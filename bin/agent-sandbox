@@ -60,8 +60,9 @@ check_bundle() {
     || { echo "REFUSED: the commits couldn't be stored as refs/agent-sandbox/$branch; whatever is on that ref now is not this result" >&2; return 1; }
 
   echo "checked: $("${g[@]}" -C "$repo" rev-list --count "$base..$tip") commit(s) on top of ${base:0:12}, stored as refs/agent-sandbox/$branch"
-  # NUL-separated: in line output git puts unusual names in quotes, and they would slip past the pattern
-  local risky links="" meta mode name changes=("${g[@]}" -C "$repo" diff --no-ext-diff --no-textconv --no-renames -z)
+  # NUL-separated: in line output git puts unusual names in quotes, and they would slip past the pattern.
+  # Submodules: .gitmodules can tell git to leave them out
+  local risky links="" meta mode name changes=("${g[@]}" -C "$repo" diff --no-ext-diff --no-textconv --no-renames --ignore-submodules=none -z)
   "${changes[@]}" --name-only "$base" "$tip" > "$scratch/names" && "${changes[@]}" --raw "$base" "$tip" > "$scratch/raw" \
     || { echo "couldn't list the changed files; look at all of them" >&2; return 1; }
   risky=$(LC_ALL=C grep -aziE "$RISKY" "$scratch/names" | printable_names) || true

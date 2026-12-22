@@ -209,6 +209,15 @@ chmod +x "$repo/.git/hooks/reference-transaction"
 check_bundle "$repo" "$result" feat/x "$base" >/dev/null
 is "no hook runs during the check" not test -e "$T/hook-ran"
 
+# a submodule that the repo itself tells git to leave out of every diff
+printf '[submodule "m"]\n\tpath = m\n\turl = https://example.invalid/m\n\tignore = all\n' > "$repo/.gitmodules"
+git -C "$repo" add .gitmodules
+git -C "$repo" update-index --add --cacheinfo "160000,$(printf '%040d' 1),m"
+git -C "$repo" commit -qm submodule
+base=$(git -C "$repo" rev-parse HEAD)
+session_test "git update-index --cacheinfo 160000,$(printf '%040d' 2),m; git commit -qm moved" >/dev/null
+is "a submodule that moved is pointed out, also with ignore = all" grep -qx "  m" <<< "$(check_bundle "$repo" "$result" feat/x "$base")"
+
 echo "--- the promises are the same everywhere"
 order=$(sed -n 's/^ORDER="\(.*\)"$/\1/p' "$ROOT/check" | tr ' ' '\n' | sort)
 # shellcheck disable=SC2016 # the backticks are Markdown
