@@ -10,6 +10,7 @@ What this kit assumes, what it stops, what it doesn't, and which of its claims h
 
 ## What the design relies on
 
+- **Nothing of the run's own is started after the kill.** Its commits are packed through a new git repo that borrows the objects and reads none of the run's git settings.
 - **The run is a system service, not a login.** Its limits are held by the system's systemd as root. The account has no systemd manager of its own, so a run can't start a unit outside its limits.
 - **The wipe runs as root, from outside.** It is not a script of the same account that a leftover process could stop or fool.
 - **Root never opens a path the caller chose.** Bundles and variables come in on stdin, results go out on stdout, and root reads a result with the rights of the sandbox account.
@@ -28,6 +29,7 @@ What this kit assumes, what it stops, what it doesn't, and which of its claims h
 - **A network that appears during a run.** Attached networks are looked up at the start. A VPN or an IPv6 prefix that arrives later is covered only if it is in a private range.
 - **Something else that deletes the network rules during a run.** `nft flush ruleset`, or a restart of `nftables.service`, removes this table with all the others, and the run goes on without it. The next start loads it again.
 - **Programs that listen in `AGENT_PORTS`.** A run reaches them. `check` fails when it finds one.
+- **Ports on this machine.** A run can listen on any free port above 1023. TCP connections to it get no answer outside `AGENT_PORTS`, but your own service can't start on a port the run holds, and a program of yours that sends UDP to that port sends it to the run.
 - **What your DNS server answers.** A run can ask for the names of devices on your LAN, and can reach that server's port 53.
 - **Abstract Unix sockets.** These have no path, so hiding `/run` doesn't hide them. Some desktop programs use them, which is one more reason to use a machine without a desktop.
 - **Hardware side channels, and load on the disk or the network.** No limits.
@@ -37,10 +39,11 @@ What this kit assumes, what it stops, what it doesn't, and which of its claims h
 ## Claimed, but without a test of its own
 
 - The ranges in the network rules apart from the ones on the test LAN. CI tries `192.168.0.0/16`, `fc00::/7` and attached public networks for real. `check` tries one address in `10.0.0.0/8`, `172.16.0.0/12`, `100.64.0.0/10` and `169.254.0.0/16`. The IPv6 ranges for NAT64, 6to4 and Teredo have no test.
-- UDP. The rules cover it and every other protocol, but all attacks use TCP.
+- Protocols other than TCP, UDP and MPTCP, and UDP or MPTCP towards this machine.
+- Extra MPTCP connections that the kernel opens by itself when the other side offers another address. Those may not carry the account's number, which the rules go by. Linux accepts no such offers by default (`ip mptcp limits`, `add_addr_accepted 0`).
 - That a run can't answer other machines over UDP.
+- Azure's platform address `168.63.129.16`. It is in the rules, but no attack goes there.
 - The unit's settings that no attack covers: kernel logs, modules, tunables, clock, host name, devices, control groups, real-time scheduling and address families.
-- `HIDE`, and `DNS_SERVERS` other than `auto`.
 - Behaviour after a reboot.
 - Machines with a desktop, a VPN, Docker networks or another firewall tool. The kit's table is separate and only ever blocks more, but no test runs beside them.
 - Attacks on `lib/run` through its arguments, apart from one bad branch name.

@@ -29,22 +29,22 @@ Each promise has a name. `check` prints PASS or FAIL for each one on your machin
 | `read-only-system` | A run can write only in its own home and in temp folders that are private to it. | Attacked: writes in a folder outside its home that is open to all. |
 | `no-privileges` | A run can't become root or another user: no sudo, no setuid programs, no user namespaces. | Attacked: runs a setuid-root program. Also tries sudo, `systemd-run` and `unshare`, without an off test. |
 | `other-processes` | A run doesn't see other accounts' processes. | Attacked: looks for process 1. |
-| `host-sockets` | Sockets in `/run`, such as Docker's and D-Bus's, aren't there for a run. | Attacked: connects to a socket in `/run` that is open to all. |
+| `host-sockets` | A run finds no socket in `/run`: not Docker's, not D-Bus's, not the DNS service's. | Attacked: connects to a planted socket and to the DNS service's, both open to all. |
 | `no-login` | Nobody logs in as the account: no password, no shell, no other groups, and SSH refuses it. | Attacked over SSH with a key planted in the account's home. |
 | `machine-ports` | On this machine a run reaches DNS and its own `AGENT_PORTS`, and no other port, whichever of the machine's addresses it uses. | Attacked: `127.0.0.1`, `::1` and the LAN address. |
-| `private-networks` | A run reaches no private range (LAN, VPN, Tailscale, cloud metadata) and no network the machine is directly attached to, over IPv4 and IPv6. | Attacked: a second machine on a test LAN, at a private and a public address, each in IPv4 and IPv6. The other ranges are only probed by `check`. |
-| `no-inbound` | Other machines can't connect to a TCP server inside a run. | Attacked: the second machine calls a server in a run. |
+| `private-networks` | A run reaches no private range (LAN, VPN, Tailscale), no cloud metadata address, and no network the machine is directly attached to, over IPv4 and IPv6. | Attacked: a second machine on a test LAN, at a private and a public address, each in IPv4 and IPv6, and once each over UDP and MPTCP. The other ranges are only probed by `check`. |
+| `no-inbound` | Other machines can't connect to a TCP server inside a run. Programs on this machine can only on `AGENT_PORTS`, so a run can't pose as your database while that is down. | Attacked: the second machine and the owner call servers in a run, on a port inside `AGENT_PORTS` and one outside. |
 | `internet-works` | DNS and the public internet work, and a run reaches its own servers on `AGENT_PORTS`. | A run fetches a public page, and a page from itself. |
 | `memory-cap` | A run and all it starts share `MEMORY_MAX`, without swap. The process that goes over is killed, and the rest goes on. | Attacked: takes 600 MB with a cap of 256 MB. |
 | `cpu-cap` | They share `CPU_QUOTA`. | Attacked: two busy loops with a cap of half a thread. |
 | `process-cap` | They share `TASKS_MAX` processes and threads. | Attacked: starts 300 with a cap of 100. |
-| `time-limit` | A run is told to stop at `TIME_LIMIT` and killed 30 seconds later, detached processes included. Commits it made are kept. | Attacked: ignores the signal and detaches a process. |
-| `one-run` | One run at a time. | Starts a second one. |
-| `wiped` | After `clean`, the account has no process, file, cron job, `at` job or shared memory left on the machine. `clean` looks again after wiping, and if anything is left, no run starts. | Leaves all of these behind, with the sandbox on and with it off, and searches the whole disk without the kit's code. Also leaves a file that can't be removed, and a stray process. |
+| `time-limit` | A run is told to stop at `TIME_LIMIT` and killed 30 seconds later, detached processes included. The kit then packs its commits, for 30 seconds at most, without starting any program of the run. | Attacked: ignores the signal, detaches a process, and plants a program in its git settings. |
+| `one-run` | One run at a time. | Starts a second one. `check` can't try this; its PASS only means that the scripts are unchanged. |
+| `wiped` | After `clean`, the account has no process, file, cron job, `at` job, shared memory, kernel keyring or core dump left on the machine. `clean` looks again after wiping, and if anything is left, no run starts. | Leaves all of these behind, with the sandbox on and with it off, and searches the whole disk without the kit's code. Attacked: hands data to the next run through a kernel keyring, and crashes to leave a core dump. Also leaves a file that can't be removed, and a stray process. |
 | `narrow-sudo` | The kit lets the owner run one root-owned script as root, and nothing else. | As an owner with no other rights, tries to run another command and to become the account. |
 | `kit-files` | Only root can change the kit's files, and `check` notices when one was changed. | Changes a script and expects FAIL. |
 
-The check of a run's commits (`result`) is tested in `tests/unit.sh`: it refuses rewritten history, damaged bundles, extra branches and commits that carry a `.git` folder, and it points out CI files, agent instructions, build scripts, symlinks and submodules.
+The check of a run's commits (`result`) is tested in `tests/unit.sh`: it refuses rewritten history, damaged bundles, extra branches and commits that carry a `.git` folder, it says so when it can't store the commits, and it points out CI files, agent instructions, build scripts, symlinks and submodules.
 
 ## What it does not protect from
 
@@ -69,6 +69,8 @@ sudo /usr/local/lib/agent-sandbox/check
 The settings are in one file, [sandbox.conf](sandbox.conf), with a line on each. After the install, edit `/etc/agent-sandbox/sandbox.conf` and run `sudo ./install.sh` again. Run `check` after every change and after every system upgrade.
 
 `--env FILE` takes `KEY=value` lines. Use an API key made for this purpose, with a spending limit, because the run can read it. Check your provider's terms before you use a personal subscription for unattended runs.
+
+`agent-sandbox logs` leaves out control characters, because a run could use them to rewrite what your terminal shows. Read the raw text with `journalctl -u agent-sandbox-run.service` only if you trust it.
 
 ## The network default, and why
 
