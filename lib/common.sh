@@ -21,7 +21,24 @@ UNIT_DIR=/etc/systemd/system
 DUMPS=/var/lib/systemd/coredump
 SCAN_DIRS=(/tmp /var/tmp /dev/shm /dev/mqueue /run /var/spool /var/mail /var/crash)
 
+# what the install puts outside its own folders
+OTHER_FILES=("$SUDOERS" "$SSHD_CONF" "$UNIT_DIR/$SLICE" "$UNIT_DIR/$NET_UNIT" "$UNIT_DIR/$RUN_UNIT" "$UNIT_DIR/$CHECK_UNIT" /usr/local/bin/agent-sandbox /usr/local/bin/run-limited)
+
 die() { echo "${0##*/}: $1" >&2; exit "${2:-1}"; }
+
+only_roots() { [ "$(stat -c %U "$1")" = root ] && [ -z "$(find "$1" -maxdepth 0 -perm /022)" ]; }
+# loose_folders PATH...: the folders above each path in which someone besides root could put another
+# file or folder in its place. sudo runs a script by its path, so each of them counts.
+loose_folders() {
+  local d
+  for d; do
+    d=$(readlink -m "$d")
+    while [ "$d" != / ]; do
+      d=$(dirname "$d")
+      [ ! -e "$d" ] || only_roots "$d" || echo "$d"
+    done
+  done | sort -u
+}
 
 CONF_KEYS="OWNER SANDBOX_USER MEMORY_MAX CPU_QUOTA TASKS_MAX TIME_LIMIT AGENT_PORTS INTERNET_PORTS DNS_SERVERS ALLOW BLOCK HIDE RUN_PATH MAX_BUNDLE_MB"
 

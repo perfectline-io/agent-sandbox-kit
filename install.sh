@@ -49,7 +49,6 @@ forget() { # forget KIND PATH
   chmod 600 "$MANIFEST.new"
   mv -f "$MANIFEST.new" "$MANIFEST"
 }
-only_roots() { [ "$(stat -c %U "$1")" = root ] && [ -z "$(find "$1" -maxdepth 0 -perm /022)" ]; }
 folder() { # folder PATH MODE
   if [ -d "$1" ] && [ ! -L "$1" ]; then
     # root runs a script from one of these, so nobody else may be able to swap it
@@ -167,7 +166,9 @@ if [ -z "$old_user" ] && { getent passwd "$SANDBOX_USER" || getent group "$SANDB
 case "$(systemctl show -P ActiveState "$RUN_UNIT" 2>/dev/null)" in inactive | failed | "") ;; *) die "a run is going; wait for it or stop it first" 75 ;; esac
 
 # before anything is made, so that a clash leaves no half of an install behind
-for f in "$CONF" "$RESOLV" "$SUDOERS" "$SSHD_CONF" "$UNIT_DIR/$SLICE" "$UNIT_DIR/$NET_UNIT" "$UNIT_DIR/$RUN_UNIT" "$UNIT_DIR/$CHECK_UNIT" /usr/local/bin/agent-sandbox /usr/local/bin/run-limited; do
+loose=$(loose_folders "$ETC" "$STATE" "$LIB" "${OTHER_FILES[@]}" | paste -sd ' ' -)
+[ -z "$loose" ] || die "someone besides root can change what is in: $loose. Whoever can do that could swap the script that sudo runs; make them root's alone first"
+for f in "$CONF" "$RESOLV" "${OTHER_FILES[@]}"; do
   if [ -e "$f" ] || [ -L "$f" ]; then in_manifest file "$f" || die "$f exists and isn't from this kit; move it away first"; fi
 done
 for f in "$ETC" "$STATE" "$LIB"; do

@@ -54,6 +54,8 @@ done < "$MANIFEST"
 for d in "$LIB" "$ETC" "$STATE" "$STATE/state" "$STATE/in"; do
   [ "$(stat -c %U "$d" 2>/dev/null)" = root ] && [ -z "$(find "$d" -maxdepth 0 -perm /022)" ] || no kit-files "others can change $d"
 done
+loose=$(loose_folders "$ETC" "$STATE" "$LIB" "${OTHER_FILES[@]}" | paste -sd ' ' -)
+[ -z "$loose" ] || no kit-files "others can swap what is in $loose"
 SANDBOX_PROMISES="owner-files read-only-system no-privileges other-processes host-sockets"
 unit_is() { # UNIT TEXT PROMISES
   local why="" p

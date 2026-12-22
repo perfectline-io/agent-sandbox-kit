@@ -105,6 +105,10 @@ OWNER=dev
 is "the sudo rule names one command" eq "$(render_sudoers | grep -v '^#')" "dev ALL=(root) NOPASSWD: /usr/local/lib/agent-sandbox/run"
 is "sizes" eq "$(to_bytes 512M) $(to_bytes 4G)" "536870912 4294967296"
 
+mkdir -p "$T/loose/a"
+chmod 755 "$T/loose/a"
+is "a folder above a path that isn't root's alone is found, also when the path isn't there yet" eq "$(loose_folders "$T/loose/a/b/c" | grep -xF -e "$T/loose" -e "$T/loose/a" | paste -sd ' ' -)" "$T/loose $T/loose/a"
+is "and root's own folders aren't" eq "$(loose_folders /proc/sys/kernel/x)" ""
 for x in @keyring io_uring_setup io_uring_enter io_uring_register; do is "a run can't call $x" grep -qE "^SystemCallFilter=~(.* )?$x( |$)" <<< "$(render_unit run)"; done
 
 echo "--- a run's git work, without the sandbox"

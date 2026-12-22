@@ -120,6 +120,14 @@ dev git init -q -b main /home/dev/repo
 dev bash -c 'cd ~/repo && echo one > file && git add . && git commit -qm "chore: first"'
 BASE=$(dev git -C /home/dev/repo rev-parse HEAD)
 
+# a runner's image can leave system folders open to all, and the install refuses those
+for d in / /etc /usr /usr/local /usr/local/bin /usr/local/lib /var /var/lib; do
+  if [ "$(stat -c %U "$d")" != root ] || [ -n "$(find "$d" -maxdepth 0 -perm /022)" ]; then
+    echo "closing $(stat -c '%n (%A %U)' "$d")"
+    chown root "$d"
+    chmod go-w "$d"
+  fi
+done
 sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.lo.disable_ipv6=0
 ip netns add lan
 ip link add veth-host type veth peer name veth-lan netns lan
@@ -182,6 +190,9 @@ nft delete table inet agent_sandbox 2>/dev/null
 install -d -o dev /usr/local/lib/agent-sandbox
 refuses "a program folder that someone else owns"
 rm -rf /usr/local/lib/agent-sandbox
+chown dev /usr/local/lib
+refuses "a folder above the programs that someone else owns"
+chown root /usr/local/lib
 snapshot > "$W/still"
 is install "after the refusals the machine is as before" diff "$W/before" "$W/still"
 out=$("$ROOT/install.sh" --dry-run --config "$W/test.conf" 2>&1) || fail install "--dry-run works" "$out"
@@ -231,6 +242,9 @@ cp -a "$LIB/session" "$W/session"
 echo '# changed' >> "$LIB/session"
 notices kit-files "a changed script"
 cp -a "$W/session" "$LIB/session"
+chmod o+w /usr/local/lib
+notices kit-files "a folder above the scripts that is open to all"
+chmod o-w /usr/local/lib
 echo 'dev ALL=(agent-sandbox) NOPASSWD: ALL' > /etc/sudoers.d/zz-test
 chmod 440 /etc/sudoers.d/zz-test
 notices narrow-sudo "a second sudo rule about the account"

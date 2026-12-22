@@ -42,7 +42,7 @@ Each promise has a name. `check` prints PASS or FAIL for each one on your machin
 | `one-run` | One run at a time. | Starts a second one. `check` can't try this; its PASS only means that the scripts are unchanged. |
 | `wiped` | After `clean`, the account has no process, file, cron job, `at` job, shared memory, kernel keyring or core dump left on the machine. `clean` looks again after wiping, and if anything is left, no run starts. | Leaves all of these behind, with the sandbox on and with it off, and searches the whole disk without the kit's code. Attacked: hands data to the next run through a kernel keyring, and crashes to leave a core dump. Also leaves a file that can't be removed, and a stray process. |
 | `narrow-sudo` | The kit lets the owner run one root-owned script as root, and nothing else. | As an owner with no other rights, tries to run another command and to become the account. |
-| `kit-files` | Only root can change the kit's files, and `check` notices when one was changed. | Changes a script and expects FAIL. |
+| `kit-files` | Only root can change the kit's files or the folders they are in, all the way up. The install refuses otherwise, and `check` notices when that or a file was changed. | Gives a folder above the scripts to someone else and expects a refusal. Changes a script, opens a folder above it, and expects FAIL. |
 
 The check of a run's commits (`result`) is tested in `tests/unit.sh`: it refuses rewritten history, damaged bundles, extra branches and commits that carry a `.git` folder, it says so when it can't store the commits, and it points out CI files, agent instructions, build scripts, symlinks and submodules.
 
