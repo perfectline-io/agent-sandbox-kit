@@ -475,20 +475,15 @@ exits narrow-sudo "the wrapper refuses a branch that is a path" 2 dev sudo -n "$
 
 systemctl start ssh.service
 ssh-keygen -q -t ed25519 -N "" -f "$W/key"
+chmod 600 "$W/key" # a runner's /opt can hand out wider modes, and ssh then ignores the key
 install -d -o agent-sandbox -g agent-sandbox -m 700 "$BOX/.ssh"
 install -o agent-sandbox -g agent-sandbox -m 600 "$W/key.pub" "$BOX/.ssh/authorized_keys"
 try_ssh() { ssh -i "$W/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 agent-sandbox@127.0.0.1 true 2>&1; }
 is no-login "SSH refuses the account, with a key it accepts in its home" grep -q "Permission denied" <<< "$(try_ssh)"
 mv /etc/ssh/sshd_config.d/50-agent-sandbox.conf "$W/sshd.conf"
-echo "LogLevel DEBUG2" > /etc/ssh/sshd_config.d/00-live-test.conf
 systemctl restart ssh.service
 out=$(try_ssh)
-rm -f /etc/ssh/sshd_config.d/00-live-test.conf
 is no-login "with the rule off the key is accepted, so the test is real" not grep "Permission denied" <<< "$out"
-if grep -q "Permission denied" <<< "$out"; then
-  ssh -v -i "$W/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null agent-sandbox@127.0.0.1 true 2>&1 | grep -iE 'key|auth|identity' | tail -n 25
-  journalctl --no-pager -n 400 -t sshd -t sshd-session -t sshd-auth | grep -iE 'key|auth|denied|refused|bad|perm|user|uid' | tail -n 60
-fi
 is no-login "and even then the account has no shell" grep -qi "not available" <<< "$out"
 mv "$W/sshd.conf" /etc/ssh/sshd_config.d/50-agent-sandbox.conf
 systemctl restart ssh.service
