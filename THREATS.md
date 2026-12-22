@@ -43,7 +43,7 @@ What this kit assumes, what it stops, what it doesn't, and which of its claims h
 - Extra MPTCP connections that the kernel opens by itself when the other side offers another address. Those may not carry the account's number, which the rules go by. Linux accepts no such offers by default (`ip mptcp limits`, `add_addr_accepted 0`).
 - That a run can't answer other machines over UDP.
 - Azure's platform address `168.63.129.16`. It is in the rules, but no attack goes there.
-- The unit's settings that no attack covers: kernel logs, modules, tunables, clock, host name, devices, control groups, real-time scheduling and address families.
+- The unit's settings that no attack covers: kernel logs, modules, tunables, clock, host name, devices, control groups, real-time scheduling, and socket types other than VM sockets.
 - Behaviour after a reboot.
 - Machines with a desktop, a VPN, Docker networks or another firewall tool. The kit's table is separate and only ever blocks more, but no test runs beside them.
 - Attacks on `lib/run` through its arguments, apart from one bad branch name.

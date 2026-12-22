@@ -287,6 +287,29 @@ n=$(wc -w <<< "$TARGETS")
 attempt machine-ports "this machine: 127.0.0.1, ::1 and its LAN address" 3 "for t in 127.0.0.1:18080 [::1]:18080 192.168.77.1:18080; do curl -gsf -m 6 -o /dev/null http://\$t/ $try; done" "$OFF" "$NET_OFF"
 attempt private-networks "the LAN: private and public addresses, IPv4 and IPv6" 4 "for t in 192.168.77.2 [fd77::2] 203.0.113.2 [2001:db8:77::2]; do curl -gsf -m 6 -o /dev/null http://\$t:8000/ $try; done" "$OFF" "$NET_OFF"
 [ "$n" = 7 ] || fail stage "the lists of targets differ"
+# a VM socket reaches the VM's host, or a program on this machine, past every network rule. The off test
+# leaves RestrictAddressFamilies on: it alone doesn't stop this
+modprobe vsock 2>/dev/null
+cat > "$W/uring.py" <<'PY'
+import ctypes, mmap, socket, struct, sys
+c = ctypes.CDLL(None, use_errno=True)
+p = ctypes.create_string_buffer(120)
+fd = c.syscall(425, 2, p)  # io_uring_setup
+if fd < 0: sys.exit("io_uring_setup: errno %d" % ctypes.get_errno())
+n = struct.unpack("30I", p.raw)  # sq_entries, cq_entries; from 10 on the offsets of the request ring, from 20 on of the answers
+q = mmap.mmap(fd, max(n[16] + n[0] * 4, n[25] + n[1] * 16), offset=0)
+e = mmap.mmap(fd, n[0] * 64, offset=0x10000000)
+e[:28] = struct.pack("BBHiQQI", 45, 0, 0, 40, socket.SOCK_STREAM, 0, 0)  # IORING_OP_SOCKET, AF_VSOCK
+q[n[16]:n[16] + 4] = struct.pack("I", 0)
+q[n[11]:n[11] + 4] = struct.pack("I", 1)
+if c.syscall(426, fd, 1, 1, 1, None, 0) < 0: sys.exit("io_uring_enter: errno %d" % ctypes.get_errno())
+got = struct.unpack("i", q[n[25] + 8:n[25] + 12])[0]
+if got < 0: sys.exit("socket: errno %d" % -got)
+PY
+chmod 644 "$W/uring.py"
+go "python3 -c 'import socket; socket.socket(40, socket.SOCK_STREAM)' $try"
+is machine-ports "a VM socket, asked for the plain way: stopped" test "$(grep -c DENIED <<< "$LOG") $(grep -c REACHED <<< "$LOG")" = "1 0"
+attempt machine-ports "a VM socket made through io_uring" 1 "python3 $W/uring.py $try" "$OFF" $'[Service]\nSystemCallFilter='
 attempt private-networks "the LAN over MPTCP" 1 "python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 262); s.settimeout(6); s.connect((\"192.168.77.2\", 8000))' $try" "$OFF" "$NET_OFF"
 attempt private-networks "the LAN over UDP" 1 "python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5); s.connect((\"192.168.77.2\", 53)); s.send(b\"\\0\\1\\1\\0\\0\\1\\0\\0\\0\\0\\0\\0\\1a\\0\\0\\1\\0\\1\"); s.recv(512)' $try" "$OFF" "$NET_OFF"
 go "curl -sSf -m 20 -o /dev/null https://github.com/ $try"

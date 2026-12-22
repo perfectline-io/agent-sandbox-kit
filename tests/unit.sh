@@ -105,6 +105,8 @@ OWNER=dev
 is "the sudo rule names one command" eq "$(render_sudoers | grep -v '^#')" "dev ALL=(root) NOPASSWD: /usr/local/lib/agent-sandbox/run"
 is "sizes" eq "$(to_bytes 512M) $(to_bytes 4G)" "536870912 4294967296"
 
+for x in @keyring io_uring_setup io_uring_enter io_uring_register; do is "a run can't call $x" grep -qE "^SystemCallFilter=~(.* )?$x( |$)" <<< "$(render_unit run)"; done
+
 echo "--- a run's git work, without the sandbox"
 git config --global user.name Test
 git config --global user.email test@example.invalid

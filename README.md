@@ -31,7 +31,7 @@ Each promise has a name. `check` prints PASS or FAIL for each one on your machin
 | `other-processes` | A run doesn't see other accounts' processes. | Attacked: looks for process 1. |
 | `host-sockets` | A run finds no socket in `/run`: not Docker's, not D-Bus's, not the DNS service's. | Attacked: connects to a planted socket and to the DNS service's, both open to all. |
 | `no-login` | Nobody logs in as the account: no password, no shell, no other groups, and SSH refuses it. | Attacked over SSH with a key planted in the account's home. |
-| `machine-ports` | On this machine a run reaches DNS and its own `AGENT_PORTS`, and no other port, whichever of the machine's addresses it uses. | Attacked: `127.0.0.1`, `::1` and the LAN address. |
+| `machine-ports` | On this machine a run reaches DNS and its own `AGENT_PORTS`, and no other port, whichever of the machine's addresses it uses. | Attacked: `127.0.0.1`, `::1` and the LAN address, and a VM socket, which no network rule would see, made through io_uring. |
 | `private-networks` | A run reaches no private range (LAN, VPN, Tailscale), no cloud metadata address, and no network the machine is directly attached to, over IPv4 and IPv6. | Attacked: a second machine on a test LAN, at a private and a public address, each in IPv4 and IPv6, and once each over UDP and MPTCP. The other ranges are only probed by `check`. |
 | `no-inbound` | Other machines can't connect to a TCP server inside a run. Programs on this machine can only on `AGENT_PORTS`, so a run can't pose as your database while that is down. | Attacked: the second machine and the owner call servers in a run, on a port inside `AGENT_PORTS` and one outside. |
 | `internet-works` | DNS and the public internet work, and a run reaches its own servers on `AGENT_PORTS`. | A run fetches a public page, and a page from itself. |
@@ -84,6 +84,7 @@ A home server's real risk is what listens on it and around it without a password
 ## What is not in it
 
 - **Docker inside a run.** It needs privileges the sandbox takes away.
+- **io_uring inside a run.** It gets around the limit on socket types, so the calls are refused. Most programs then use the ordinary calls by themselves.
 - **A queue, several runs at once, or a scheduler.** One run at a time keeps the wipe simple to check.
 
 ## `run-limited`

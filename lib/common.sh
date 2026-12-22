@@ -283,7 +283,9 @@ SystemCallArchitectures=native
 LockPersonality=yes
 RestrictRealtime=yes
 # kernel keyrings belong to the account's number, not to a process or a file, so they would outlive a wipe
-SystemCallFilter=~@keyring
+# io_uring makes sockets without the socket() call, which is all that RestrictAddressFamilies looks at. The
+# network rules know nothing of a VM's sockets to its host, for one, so that way around has to be closed
+SystemCallFilter=~@keyring io_uring_setup io_uring_enter io_uring_register
 SystemCallErrorNumber=EPERM
 # asks for no core dumps; systemd 255 may store one anyway, so the wipe looks for them too
 LimitCORE=0
