@@ -1,0 +1,42 @@
+#!/bin/bash -p
+# Runs as the sandbox account, inside the sandbox that agent-sandbox-run.service describes.
+#   session run       unpack the repo in ~/work and become the command
+#   session collect   after the run, however it ended: pack its new commits as one bundle
+# tests/unit.sh runs it as a normal user, with the two folders below set to its own.
+set -euo pipefail
+IN=${SESSION_IN:-/var/lib/agent-sandbox/in}
+TEMPLATE=${SESSION_TEMPLATE:-/usr/local/lib/agent-sandbox/home}
+branch=$(cat "$IN/branch") base=$(cat "$IN/base")
+say() { echo "[sandbox] $*"; }
+
+case "${1:-}" in
+  run)
+    cp -R "$TEMPLATE/." "$HOME/"
+    mkdir "$HOME/.sandbox"
+    git clone --quiet --origin start --branch "$branch" -- "$IN/repo.bundle" "$HOME/work"
+    cd "$HOME/work"
+    git remote remove start
+    [ "$(git rev-parse HEAD)" = "$base" ] || { say "the bundle's $branch isn't at $base"; exit 1; }
+    if [ -f "$IN/env" ]; then
+      # plain KEY=value lines: nothing in them is run
+      while IFS= read -r line || [ -n "$line" ]; do
+        [[ $line =~ ^(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+        key=${BASH_REMATCH[2]} val=${BASH_REMATCH[3]}
+        if [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}; fi
+        export "$key=$val"
+      done < "$IN/env"
+    fi
+    mapfile -d '' -t cmd < "$IN/command"
+    exec "${cmd[@]}"
+    ;;
+  collect)
+    cd "$HOME/work" 2>/dev/null || { say "no repo to collect from"; exit 0; }
+    tip=$(git rev-parse --verify --quiet "refs/heads/$branch") || { say "branch $branch is gone; nothing to collect"; exit 0; }
+    [ -z "$(git status --porcelain 2>/dev/null)" ] || say "there are uncommitted changes; only commits on $branch are given back"
+    [ "$tip" != "$base" ] || { say "no new commits on $branch"; exit 0; }
+    mkdir -p "$HOME/.sandbox"
+    git bundle create --quiet "$HOME/.sandbox/result.bundle" "$base..refs/heads/$branch"
+    say "packed $(git rev-list --count "$base..$tip") new commit(s) on $branch"
+    ;;
+  *) echo "usage: session run|collect" >&2; exit 2 ;;
+esac

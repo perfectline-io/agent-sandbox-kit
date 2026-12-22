@@ -1,0 +1,148 @@
+#!/bin/bash -p
+# Holds this machine against every promise in README.md: one PASS or FAIL per promise, with the reason.
+#   sudo /usr/local/lib/agent-sandbox/check
+# It compares the installed files, asks systemd and the kernel what they enforce, and looks around from
+# inside the sandbox. While a run is going or waits to be wiped, the look from inside is left out (SKIP).
+# The look tries to reach a few private addresses and example.com. Changes nothing.
+# Exit 1 if a promise fails; 2 if a promise could not be checked and none failed.
+# shellcheck disable=SC2015 # "test && ok || no": ok and no never fail
+set -uo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+case "${1:-}" in
+  "") ;;
+  -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; exit 0 ;;
+  *) echo "check: takes no arguments (-h)" >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || { echo "check: run it with sudo" >&2; exit 2; }
+if [ ! -f /etc/agent-sandbox/manifest ]; then echo "check: not installed" >&2; exit 1; fi
+# shellcheck source=lib/common.sh
+. /usr/local/lib/agent-sandbox/common.sh
+load_conf "$CONF"
+
+ORDER="owner-files read-only-system no-privileges other-processes host-sockets no-login machine-ports private-networks no-inbound internet-works memory-cap cpu-cap process-cap time-limit one-run wiped narrow-sudo kit-files"
+declare -A bad=() skipped=() good=()
+ok() { good[$1]=1; }
+no() { bad[$1]+="${bad[$1]:+; }$2"; }
+skip() { skipped[$1]+="${skipped[$1]:+; }$2"; }
+want() { if [ "$3" = "$4" ]; then ok "$1"; else no "$1" "$2 is '$3', expected '$4'"; fi; }
+
+# --- the account
+uid=$(id -u "$SANDBOX_USER" 2>/dev/null) || { echo "FAIL no-login: the account $SANDBOX_USER is gone"; exit 1; }
+want no-login groups "$(id -nG "$SANDBOX_USER")" "$SANDBOX_USER"
+want no-login shell "$(getent passwd "$SANDBOX_USER" | cut -d: -f7)" /usr/sbin/nologin
+case "$(getent shadow "$SANDBOX_USER" | cut -d: -f2)" in '!'* | '*'*) ok no-login ;; *) no no-login "the account has a password" ;; esac
+if command -v sshd >/dev/null; then
+  # what sshd would really do for this account, whatever file it comes from
+  made=""
+  [ -d /run/sshd ] || { mkdir -m 755 /run/sshd && made=1; }
+  asked=$(sshd -T -C "user=$SANDBOX_USER,host=localhost,addr=127.0.0.1" 2>/dev/null)
+  if grep -qx "denyusers $SANDBOX_USER" <<< "$asked"; then ok no-login; else no no-login "sshd doesn't refuse $SANDBOX_USER"; fi
+  [ -z "$made" ] || rmdir /run/sshd 2>/dev/null
+fi
+grep -q "^$SANDBOX_USER:" /etc/subuid /etc/subgid 2>/dev/null && no no-privileges "$SANDBOX_USER has sub-ids in /etc/subuid or /etc/subgid"
+
+# --- files: root-owned, as installed; units: as the settings say, and nothing overrides them
+while read -r kind path sum; do
+  case "$kind" in
+    file)
+      if [ ! -f "$path" ] || [ -L "$path" ]; then no kit-files "$path is missing"
+      elif [ "$(stat -c %U:%G "$path")" != root:root ] || [ -n "$(find "$path" -maxdepth 0 -perm /022)" ]; then no kit-files "others can change $path"
+      elif [ "$path" != "$CONF" ] && [ "$(sha256sum < "$path" | cut -d' ' -f1)" != "$sum" ]; then no kit-files "$path was changed after the install"
+      else ok kit-files; fi ;;
+  esac
+done < "$MANIFEST"
+for d in "$LIB" "$ETC" "$STATE" "$STATE/state" "$STATE/in"; do
+  [ "$(stat -c %U "$d" 2>/dev/null)" = root ] && [ -z "$(find "$d" -maxdepth 0 -perm /022)" ] || no kit-files "others can change $d"
+done
+SANDBOX_PROMISES="owner-files read-only-system no-privileges other-processes host-sockets"
+unit_is() { # UNIT TEXT PROMISES
+  local why="" p
+  cmp -s "$UNIT_DIR/$1" - <<< "$2" || why="$1 differs from the settings; run install.sh again"
+  [ -z "$(systemctl show -P DropInPaths "$1")" ] || why="$1 is overridden by $(systemctl show -P DropInPaths "$1")"
+  [ "$(systemctl show -P NeedDaemonReload "$1")" = no ] || why="$1 changed on disk and isn't loaded; systemctl daemon-reload"
+  for p in $3; do if [ -n "$why" ]; then no "$p" "$why"; fi; done
+}
+unit_is "$RUN_UNIT" "$(render_unit run)" "$SANDBOX_PROMISES time-limit memory-cap cpu-cap process-cap"
+unit_is "$CHECK_UNIT" "$(render_unit check)" "$SANDBOX_PROMISES"
+unit_is "$SLICE" "$(render_slice)" "memory-cap cpu-cap process-cap"
+unit_is "$NET_UNIT" "$(render_net_unit)" "machine-ports private-networks no-inbound"
+[ "$(systemctl show -P RuntimeMaxUSec "$RUN_UNIT")" != infinity ] && ok time-limit || no time-limit "systemd has no time limit for the run"
+
+# --- sudo
+want narrow-sudo "$SUDOERS" "$(cat "$SUDOERS" 2>/dev/null)" "$(render_sudoers)"
+want narrow-sudo "mode of $SUDOERS" "$(stat -c '%a %U:%G' "$SUDOERS" 2>/dev/null)" "440 root:root"
+others=$(grep -rlE "(^|[^a-z0-9-])$SANDBOX_USER([^a-z0-9-]|$)" /etc/sudoers /etc/sudoers.d 2>/dev/null | grep -vxF "$SUDOERS" | paste -sd ' ' -)
+[ -z "$others" ] || no narrow-sudo "$SANDBOX_USER is also named in $others"
+
+# --- the network rules as loaded, before the look from inside
+rules=$(nft list table inet agent_sandbox 2>/dev/null)
+if ! grep -qE "skuid ($uid|\"?$SANDBOX_USER\"?) goto sandbox" <<< "$rules"; then
+  for p in machine-ports private-networks no-inbound; do no $p "the network rules aren't loaded (systemctl restart $NET_UNIT)"; done
+else
+  grep -q 'ct direction reply oifname != "lo" .*reject' <<< "$rules" && ok no-inbound || no no-inbound "the rule for answers to other machines is missing"
+fi
+if [ -n "$AGENT_PORTS" ]; then
+  while read -r addr user; do
+    [ "$user" = "$uid" ] || no machine-ports "another program listens on $addr, inside AGENT_PORTS, where runs reach it"
+  done < <(ss -Hltne "sport >= :${AGENT_PORTS%-*} and sport <= :${AGENT_PORTS#*-}" 2>/dev/null | awk '{ u = 0; for (i = 1; i <= NF; i++) if ($i ~ /^uid:/) u = substr($i, 5); print $4, u }')
+fi
+counter() { nft list counter inet agent_sandbox "$1" 2>/dev/null | awk '/packets/ { for (i = 1; i < NF; i++) if ($i == "packets") print $(i + 1) }'; }
+
+# --- the look from inside
+state=$("$LIB/run" status)
+if [ "$state" != idle ]; then
+  for p in $SANDBOX_PROMISES machine-ports private-networks internet-works memory-cap cpu-cap process-cap wiped; do skip "$p" "a run is $state; check again after clean"; done
+  [ "$state" = active ] && ok one-run
+else
+  left=$("$LIB/run" leftovers)
+  [ -z "$left" ] && ok wiped || no wiped "the account still has: $(sed -n 1,3p <<< "$left" | paste -sd ';' -)"
+  exec 9> "$STATE/state/lock"
+  flock -w 10 9 || { echo "check: a start or clean is going; try again" >&2; exit 2; }
+  machine0=$(counter blocked_machine) private0=$(counter blocked_private) blocked=0
+  : > "$STATE/state/probe.out"
+  systemctl start "$CHECK_UNIT" 2>/dev/null
+  machine1=$(counter blocked_machine) private1=$(counter blocked_private)
+  systemctl reset-failed "$CHECK_UNIT" 2>/dev/null
+  flock -u 9
+  if [ "$(tail -n 1 "$STATE/state/probe.out")" != "done" ]; then
+    for p in $SANDBOX_PROMISES machine-ports private-networks internet-works memory-cap cpu-cap process-cap; do no "$p" "the look from inside didn't finish (journalctl -u $CHECK_UNIT)"; done
+  fi
+  while read -r kind a b c; do
+    case "$kind $a" in
+      "see works") [ "${b}" = yes ] || no read-only-system "a run $c: no" ;;
+      "see "*) if [ "$b" = yes ]; then ok "$a"; else no "$a" "not so: $c"; fi ;;
+      "cap memory.max") want memory-cap memory.max "$b" "$(to_bytes "$MEMORY_MAX")" ;;
+      "cap memory.swap.max") want memory-cap memory.swap.max "$b" 0 ;;
+      "cap pids.max") want process-cap pids.max "$b" "$TASKS_MAX" ;;
+      "cap cpu.max")
+        # quota and period in microseconds: 200% is 200000 100000
+        if [[ $b =~ ^[0-9]+$ && $c =~ ^[0-9]+$ ]] && [ $((b * 100 / c)) = "${CPU_QUOTA%\%}" ]; then ok cpu-cap; else no cpu-cap "cpu.max is '$b $c'"; fi ;;
+      "net machine" | "net private")
+        p=machine-ports
+        [ "$a" = machine ] || p=private-networks
+        case "$c" in
+          blocked) ok $p; [ "$a" = machine ] || blocked=$((blocked + 1)) ;;
+          no-route) ;; # this machine has no such network, IPv6 for example
+          *) no $p "$b was not blocked ($c)" ;;
+        esac ;;
+      "net dns" | "net public")
+        if [ "$INTERNET_PORTS" != all ]; then ok internet-works
+        elif [ "$c" = open ]; then ok internet-works; else no internet-works "$a $b: $c"; fi ;;
+    esac
+  done < "$STATE/state/probe.out"
+  # "blocked" could also be a router's answer, so the rules' own counters have to agree
+  [ "${machine1:-0}" -gt "${machine0:-0}" ] || no machine-ports "the rules counted no blocked connection"
+  [ $((${private1:-0} - ${private0:-0})) -ge "$blocked" ] && [ "$blocked" -gt 0 ] || no private-networks "the rules counted fewer blocked connections than were tried"
+fi
+[ -n "${bad[kit-files]:-}" ] || ok one-run # a rule of the scripts themselves: it holds as long as they are unchanged
+
+fails=0 skips=0
+for p in $ORDER; do
+  if [ -n "${bad[$p]:-}" ]; then echo "FAIL $p: ${bad[$p]}"; fails=$((fails + 1))
+  elif [ -n "${skipped[$p]:-}" ]; then echo "SKIP $p: ${skipped[$p]}"; skips=$((skips + 1))
+  elif [ -n "${good[$p]:-}" ]; then echo "PASS $p"
+  else echo "FAIL $p: nothing confirmed it"; fails=$((fails + 1)); fi
+done
+echo "$fails failed, $skips skipped"
+[ "$fails" = 0 ] || exit 1
+[ "$skips" = 0 ] || exit 2

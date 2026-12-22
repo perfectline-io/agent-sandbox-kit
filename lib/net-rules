@@ -1,0 +1,25 @@
+#!/bin/bash -p
+# Loads, prints or removes the nftables table that limits what the sandbox account reaches.
+#   net-rules apply    load it for the networks and DNS servers this machine has right now
+#   net-rules print    show what apply would load
+#   net-rules remove   take it away
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+# shellcheck source=lib/common.sh
+. /usr/local/lib/agent-sandbox/common.sh
+load_conf "$CONF"
+
+table() {
+  local uid dns=$DNS_SERVERS onlink
+  uid=$(id -u "$SANDBOX_USER")
+  if [ "$dns" = auto ]; then dns=$(resolv_servers < /etc/resolv.conf); fi
+  onlink=$({ ip -4 route show table all; ip -6 route show table all; } | onlink_prefixes)
+  render_nft "$uid" "$dns" "$onlink"
+}
+
+case "${1:-}" in
+  apply) rules=$(table); nft -f - <<< "$rules" ;; # one transaction: there is never a moment without rules
+  print) table ;;
+  remove) nft delete table inet agent_sandbox 2>/dev/null || true ;;
+  *) die "usage: net-rules apply|print|remove" 2 ;;
+esac

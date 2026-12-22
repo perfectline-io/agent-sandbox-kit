@@ -1,0 +1,48 @@
+#!/bin/bash
+# run-limited: run one command with a ceiling on CPU, memory, processes and time, so a test suite or
+# a build can't starve the rest of the machine. It limits resources only: the command keeps your
+# files, your network and your rights. For those limits, use agent-sandbox.
+#
+#   run-limited [-c CORES] [-m MEMORY] [-p PROCESSES] [-t TIME] [--] COMMAND [ARG...]
+#     -c CORES      CPU threads it may use together (default: all but 1)
+#     -m MEMORY     RAM, such as 512M or 8G, with no swap (default: half of the machine's)
+#     -p PROCESSES  processes and threads (default: 4096)
+#     -t TIME       such as 90s, 30min or 2h; then it is ended (default: no limit)
+#
+#   run-limited -c 4 -m 6G npm test
+#
+# Over the memory limit, the kernel kills the largest process inside the limit, and only there.
+# Needs a systemd user session (a normal login has one). As root it uses the system's systemd.
+set -euo pipefail
+usage() { sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0"; }
+bad() { echo "run-limited: $1 (try -h)" >&2; exit 2; }
+
+cores=$(nproc)
+[ "$cores" -le 1 ] || cores=$((cores - 1))
+mem=$(awk '/^MemTotal:/ { print int($2 / 2048) }' /proc/meminfo)M
+tasks=4096
+time=infinity
+while getopts ":c:m:p:t:h-:" o; do
+  case "$o" in
+    c) cores=$OPTARG ;;
+    m) mem=$OPTARG ;;
+    p) tasks=$OPTARG ;;
+    t) time=$OPTARG ;;
+    h) usage; exit 0 ;;
+    -) [ "$OPTARG" = help ] || bad "unknown option --$OPTARG"; usage; exit 0 ;;
+    :) bad "-$OPTARG needs a value" ;;
+    *) bad "unknown option -$OPTARG" ;;
+  esac
+done
+shift $((OPTIND - 1))
+[ $# -gt 0 ] || bad "no command given"
+[[ $cores =~ ^[1-9][0-9]*$ ]] || bad "-c is a whole number"
+[[ $mem =~ ^[1-9][0-9]*[MG]$ ]] || bad "-m looks like 512M or 8G"
+[[ $tasks =~ ^[1-9][0-9]*$ ]] || bad "-p is a whole number"
+[[ $time =~ ^(infinity|[1-9][0-9]*(s|min|h))$ ]] || bad "-t looks like 90s, 30min or 2h"
+
+where=(--user)
+if [ "$(id -u)" = 0 ]; then where=(); else export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; fi
+exec systemd-run "${where[@]}" --scope --quiet --collect \
+  -p CPUQuota="$((cores * 100))%" -p MemoryMax="$mem" -p MemorySwapMax=0 -p TasksMax="$tasks" -p RuntimeMaxSec="$time" \
+  -- "$@"

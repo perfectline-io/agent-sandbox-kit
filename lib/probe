@@ -1,0 +1,46 @@
+#!/bin/bash -p
+# Looks at the sandbox from inside. check runs it in agent-sandbox-check.service, which has the same
+# settings as a run, and turns these lines into PASS or FAIL:
+#   see PROMISE yes|no DETAIL            yes: protected
+#   cap FILE VALUE                       what the kernel enforces for the slice
+#   net KIND ADDRESS RESULT              open, closed (something answered "no"), blocked, no-route, silent
+set -uo pipefail
+export LC_ALL=C
+see() { local p=$1 d=$2; shift 2; if "$@" 2>/dev/null; then echo "see $p yes $d"; else echo "see $p no $d"; fi; }
+can_write() { (: > "$1/.agent-sandbox-probe") 2>/dev/null && rm -f "$1/.agent-sandbox-probe"; }
+cannot_write() { ! can_write "$1"; }
+empty() { [ -z "$(ls -A "$1" 2>/dev/null)" ]; }
+
+for d in /home /root; do see owner-files "$d is empty" empty "$d"; done
+see no-privileges "NoNewPrivs is set" grep -qE '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+see no-privileges "no capabilities" grep -qE '^CapBnd:[[:space:]]+0+$' /proc/self/status
+for d in /etc /usr/local/bin /opt /var /var/lib /var/lib/agent-sandbox /var/lib/agent-sandbox/in; do
+  see read-only-system "can't write in $d" cannot_write "$d"
+done
+for d in "$HOME" /tmp /var/tmp /dev/shm; do see works "can write in $d" can_write "$d"; done
+see other-processes "process 1 is hidden" test ! -e /proc/1/status
+see host-sockets "no Docker socket" test ! -e /run/docker.sock
+see host-sockets "no D-Bus socket" test ! -e /run/dbus
+see host-sockets "/run/user is empty" empty /run/user
+for f in memory.max memory.swap.max pids.max cpu.max; do echo "cap $f $(cat "/sys/fs/cgroup/agentsandbox.slice/$f" 2>/dev/null)"; done
+
+try_connect() {
+  local out rc=0
+  # shellcheck disable=SC2016 # the inner bash reads $0 and $1
+  out=$(timeout 5 bash -c 'exec 3<> "/dev/tcp/$0/$1"' "$1" "$2" 2>&1) || rc=$?
+  [ "$rc" != 0 ] || { echo open; return; }
+  case "$out" in
+    *"Connection refused"*) echo closed ;;
+    *"No route to host"* | *"Permission denied"* | *"Operation not permitted"*) echo blocked ;;
+    *"Network is unreachable"* | *"Cannot assign requested address"*) echo no-route ;;
+    *) if [ "$rc" = 124 ]; then echo silent; else echo other; fi ;;
+  esac
+}
+own=$(ip -o -4 addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }')
+for a in 127.0.0.1 ::1 $own; do echo "net machine $a $(try_connect "$a" 9)"; done
+for a in 10.255.255.254 172.31.255.254 192.168.255.254 100.127.255.254 169.254.169.254 fd00::1; do
+  echo "net private $a $(try_connect "$a" 80)"
+done
+if getent ahosts example.com > /dev/null 2>&1; then echo "net dns example.com open"; else echo "net dns example.com none"; fi
+echo "net public example.com $(try_connect example.com 443)"
+echo "done"

@@ -1,0 +1,149 @@
+#!/bin/bash -p
+# Starts, stops and wipes the one agent run this machine can have. Runs as root through one sudo rule
+# (/etc/sudoers.d/agent-sandbox). People use the `agent-sandbox` command, which calls this.
+#
+#   run env                             stdin: KEY=value lines, the variables of the next run
+#   run start --branch B --base COMMIT -- COMMAND [ARG...]     stdin: a git bundle with branch B
+#   run status                          idle, active, or finished and how
+#   run info                            the branch and base commit of the last run
+#   run logs                            what the last run printed
+#   run stop                            ends the run; its commits are still packed
+#   run result                          stdout: the bundle with the run's commits (never while it runs)
+#   run clean                           wipes everything the account has, then looks again
+#   run leftovers                       prints what the account has outside a run (nothing, when clean)
+#
+# Files come in on stdin and go out on stdout, so root never opens a path that the caller chose.
+# Exit: 0 fine, 2 wrong usage, 3 not clean, 4 no result, 75 busy, 1 anything else.
+set -euo pipefail
+umask 027
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+cd /
+# shellcheck source=lib/common.sh
+. /usr/local/lib/agent-sandbox/common.sh
+[ "$(id -u)" = 0 ] || die "only root can do this; use the agent-sandbox command"
+load_conf "$CONF"
+uid=$(id -u "$SANDBOX_USER") gid=$(id -g "$SANDBOX_USER")
+IN=$STATE/in
+DIRTY=$STATE/state/dirty   # there from the moment a run starts until a wipe has been checked
+CURSOR=$STATE/state/cursor # where in the journal the last run begins
+
+lock() {
+  exec 9> "$STATE/state/lock"
+  flock -w "$1" 9 || die "another start, stop or clean is still going" 75
+}
+is_active() {
+  case "$(systemctl show -P ActiveState "$RUN_UNIT")" in inactive | failed) return 1 ;; *) return 0 ;; esac
+}
+# take FILE LIMIT: stdin into in/FILE, which the run can read and not change
+take() {
+  local tmp=$IN/.$1.new
+  head -c "$(($2 + 1))" > "$tmp"
+  if [ "$(stat -c %s "$tmp")" -gt "$2" ]; then rm -f "$tmp"; die "$1 is larger than $2 bytes"; fi
+  chown root:"$gid" "$tmp"
+  chmod 640 "$tmp"
+  mv -f "$tmp" "$IN/$1"
+}
+
+leftovers() {
+  local p
+  for p in $(pids_of "$uid"); do echo "process $p ($(cat "/proc/$p/comm" 2>/dev/null || echo gone))"; done
+  { find "$SANDBOX_HOME" -mindepth 1 -maxdepth 1 -print0; files_of "$uid" "$gid"; } | tr '\n\0' '?\n' | sed 's/^/file /'
+  ipc_of "$uid" | sed 's/^/ipc /'
+  find "$IN" -mindepth 1 | sed 's/^/input /'
+}
+
+wipe() {
+  local pass p kind id
+  systemctl stop "$RUN_UNIT" 2>/dev/null || true
+  systemctl reset-failed "$RUN_UNIT" 2>/dev/null || true
+  # the account has no login, so it should have no systemd manager of its own; one that is there goes
+  systemctl stop "user@$uid.service" "user-$uid.slice" 2>/dev/null || true
+  for pass in 1 2 3 4 5; do
+    # processes first, so nothing is left to write new files; files next (cron and at jobs are files)
+    for p in $(pids_of "$uid"); do kill -KILL "$p" 2>/dev/null || true; done
+    files_of "$uid" "$gid" | xargs -0r rm -rf --one-file-system -- 2>/dev/null || true
+    ipc_of "$uid" | while read -r kind id; do ipcrm "-$kind" "$id" 2>/dev/null || true; done
+    # the home itself goes too: the account owns it and can change its mode and access lists
+    rm -rf --one-file-system -- "$SANDBOX_HOME" 2>/dev/null || true
+    [ -d "$SANDBOX_HOME" ] || mkdir "$SANDBOX_HOME"
+    chown "$uid:$gid" "$SANDBOX_HOME"
+    chmod 700 "$SANDBOX_HOME"
+    find "$IN" -mindepth 1 -delete
+    if [ -z "$(leftovers)" ]; then rm -f "$DIRTY"; return 0; fi
+    sleep 1
+  done
+  touch "$DIRTY"
+  echo "run: NOT clean after $pass passes, so no run will start. Left over:" >&2
+  leftovers | sed -n 1,20p | cat -v >&2
+  exit 3
+}
+
+start() {
+  local branch="" base="" left
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --branch) branch=${2:-}; shift 2 || die "--branch needs a value" 2 ;;
+      --base) base=${2:-}; shift 2 || die "--base needs a value" 2 ;;
+      --) shift; break ;;
+      *) die "start: unknown option $1" 2 ;;
+    esac
+  done
+  [ $# -gt 0 ] || die "start: no command after --" 2
+  [[ $branch =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ && $branch != *..* && $branch != *//* ]] || die "start: not a usable branch name" 2
+  [[ $base =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || die "start: --base is a full commit id" 2
+  lock 10
+  ! is_active || die "a run is going; one at a time" 75
+  [ ! -e "$DIRTY" ] || die "the last run hasn't been wiped: get its result, then run clean" 3
+  left=$(leftovers | grep -vxF "input $IN/env" || true)
+  [ -z "$left" ] || die "the account isn't clean, so nothing starts; run clean. First: $(head -n 1 <<< "$left" | cat -v)" 3
+  touch "$DIRTY"
+  take repo.bundle $((MAX_BUNDLE_MB * 1048576))
+  printf '%s' "$branch" | take branch 1000
+  printf '%s' "$base" | take base 1000
+  printf '%s\0' "$@" | take command 1000000
+  journalctl -n 0 --show-cursor 2>/dev/null | sed -n 's/^-- cursor: //p' > "$CURSOR"
+  systemctl reset-failed "$RUN_UNIT" 2>/dev/null || true
+  systemctl start "$RUN_UNIT" || die "the run didn't start (see: agent-sandbox logs); run clean"
+  echo "started"
+}
+
+status() {
+  if is_active; then echo active
+  elif [ ! -e "$DIRTY" ]; then echo idle
+  else echo "finished: $(systemctl show -P Result "$RUN_UNIT")"; fi
+}
+
+logs() {
+  [ -s "$CURSOR" ] || return 0
+  journalctl --sync 2>/dev/null || true
+  journalctl -q --no-pager -o cat -u "$RUN_UNIT" --after-cursor="$(cat "$CURSOR")"
+}
+
+result() {
+  local f=$SANDBOX_HOME/.sandbox/result.bundle max=$((MAX_BUNDLE_MB * 1048576)) size
+  # as the account and never as root: a link in its place reaches only what a run could read anyway
+  local as=(setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs --)
+  lock 10
+  ! is_active || die "the run is still going" 75
+  [ -z "$(pids_of "$uid")" ] || die "the account still has processes; run clean" 3
+  "${as[@]}" test -f "$f" || die "no result: the run made no new commits, or it was wiped" 4
+  size=$("${as[@]}" stat -L -c %s "$f")
+  [ "$size" -le "$max" ] || die "the result is larger than MAX_BUNDLE_MB"
+  "${as[@]}" head -c "$max" "$f"
+}
+
+cmd=${1:-}
+[ $# -eq 0 ] || shift
+case "$cmd" in
+  start) start "$@" ;;
+  env) lock 10; ! is_active || die "a run is going; one at a time" 75; take env 65536 ;;
+  status) status ;;
+  info) for f in branch base; do [ ! -f "$IN/$f" ] || echo "$f $(cat "$IN/$f")"; done ;;
+  logs) logs ;;
+  stop) lock 60; systemctl stop "$RUN_UNIT"; echo stopped ;;
+  result) result ;;
+  clean) lock 60; wipe; echo clean ;;
+  leftovers) leftovers | cat -v ;;
+  -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0" ;;
+  *) die "usage: run env|start|status|info|logs|stop|result|clean|leftovers (run -h)" 2 ;;
+esac

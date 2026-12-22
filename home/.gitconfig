@@ -1,0 +1,8 @@
+# Copied into the sandbox account's home at the start of every run.
+[user]
+	name = Agent run
+	email = agent@sandbox.invalid
+[init]
+	defaultBranch = main
+[advice]
+	detachedHead = false

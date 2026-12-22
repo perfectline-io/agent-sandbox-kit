@@ -1,0 +1,114 @@
+#!/bin/bash
+# Give a repo to an agent in the sandbox account, and take its commits back after checking them.
+#
+#   agent-sandbox start [--repo DIR] [--env FILE] -- COMMAND [ARG...]
+#                         hands over the current branch (committed work only) and starts COMMAND in it
+#   agent-sandbox status  idle, active, or finished and how (success, timeout, exit-code...)
+#   agent-sandbox wait    waits until the run ends
+#   agent-sandbox logs    what the run printed
+#   agent-sandbox stop    ends the run early; its commits are kept
+#   agent-sandbox result [--repo DIR]
+#                         checks the run's commits and puts them in refs/agent-sandbox/BRANCH. It never
+#                         changes your branch, your files or a remote: you read them and merge
+#   agent-sandbox clean   wipes the account and checks that it is empty. Needed before the next start
+#
+# --env FILE holds KEY=value lines, an API key for example. The run can read them, and so can
+# anything the run starts. Runs as you; only /usr/local/lib/agent-sandbox/run runs as root, through sudo.
+set -euo pipefail
+RUN=/usr/local/lib/agent-sandbox/run
+umask 077
+
+die() { echo "agent-sandbox: $1" >&2; exit "${2:-1}"; }
+root_run() { sudo -n "$RUN" "$@"; }
+
+# Files that run code, or steer an agent or a CI job, when someone opens or builds the repo.
+RISKY='(^|/)(\.github/|\.gitlab-ci\.yml$|\.circleci/|\.claude/|\.cursor/|\.codex/|\.mcp\.json$|AGENTS\.md$|CLAUDE\.md$|\.vscode/|\.idea/|\.devcontainer/|\.envrc$|\.husky/|lefthook\.ya?ml$|\.pre-commit-config\.yaml$|\.gitattributes$|\.gitmodules$|package\.json$|\.npmrc$|Makefile$|[Jj]ustfile$|Dockerfile$|setup\.py$|conftest\.py$|build\.rs$)'
+
+# check_bundle REPO BUNDLE BRANCH BASE: checks the bundle in a scratch repo, then stores its commits
+# in REPO as refs/agent-sandbox/BRANCH. Nothing reaches REPO before every check has passed.
+check_bundle() {
+  local repo=$1 bundle=$2 branch=$3 base=$4 ref=refs/heads/$3 heads tip objects scratch
+  # hooks and settings of the repo or the user can't run code during the check
+  local g=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false
+    -c fetch.fsckObjects=true -c transfer.fsckObjects=true -c fetch.recurseSubmodules=false)
+  heads=$("${g[@]}" bundle list-heads "$bundle" 2>/dev/null) || { echo "REFUSED: not a git bundle" >&2; return 1; }
+  [[ $heads =~ ^([0-9a-f]{40}|[0-9a-f]{64})\ "$ref"$ ]] || { echo "REFUSED: the bundle must hold $branch and nothing else" >&2; return 1; }
+  tip=${BASH_REMATCH[1]}
+  "${g[@]}" -C "$repo" cat-file -e "$base^{commit}" 2>/dev/null || { echo "REFUSED: this repo doesn't have the commit the run started from ($base); wrong --repo?" >&2; return 1; }
+  objects=$("${g[@]}" -C "$repo" rev-parse --path-format=absolute --git-path objects)
+  scratch=$(mktemp -d)
+  # shellcheck disable=SC2064 # the folder's name as it is now
+  trap "rm -rf '$scratch'" RETURN
+  "${g[@]}" init --quiet --bare --object-format="$("${g[@]}" -C "$repo" rev-parse --show-object-format)" "$scratch/check.git"
+  echo "$objects" > "$scratch/check.git/objects/info/alternates"
+  "${g[@]}" -C "$scratch/check.git" fetch --quiet --no-tags --no-write-fetch-head "$bundle" "$ref:refs/heads/result" \
+    || { echo "REFUSED: git found broken or dangerous objects in the bundle" >&2; return 1; }
+  [ "$("${g[@]}" -C "$scratch/check.git" rev-parse refs/heads/result)" = "$tip" ] || { echo "REFUSED: the bundle's header and content differ" >&2; return 1; }
+  "${g[@]}" -C "$scratch/check.git" merge-base --is-ancestor "$base" "$tip" \
+    || { echo "REFUSED: the run rewrote history: its $branch doesn't build on $base" >&2; return 1; }
+  "${g[@]}" -C "$repo" fetch --quiet --no-tags --no-write-fetch-head "$scratch/check.git" "+refs/heads/result:refs/agent-sandbox/$branch"
+
+  echo "checked: $("${g[@]}" -C "$repo" rev-list --count "$base..$tip") commit(s) on top of ${base:0:12}, stored as refs/agent-sandbox/$branch"
+  local risky links
+  risky=$("${g[@]}" -C "$repo" diff --no-ext-diff --no-textconv --name-only "$base" "$tip" | grep -E "$RISKY" || true)
+  links=$("${g[@]}" -C "$repo" diff --no-ext-diff --no-textconv --raw "$base" "$tip" | awk '$2 == "120000" || $2 == "160000"' | cut -f 2- || true)
+  # shellcheck disable=SC2001 # sed puts the spaces in front of every line
+  if [ -n "$risky" ]; then printf 'read these first, they can run code or steer an agent when the repo is opened or built:\n%s\n' "$(sed 's/^/  /' <<< "$risky")"; fi
+  # shellcheck disable=SC2001
+  if [ -n "$links" ]; then printf 'these are symlinks or submodules, look where they point:\n%s\n' "$(sed 's/^/  /' <<< "$links")"; fi
+  return 0
+}
+
+options() { # --repo and --env, for start and result
+  repo=. env_file=/dev/null
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --repo) repo=${2:-}; shift 2 || die "--repo needs a folder" 2 ;;
+      --env) env_file=${2:-}; shift 2 || die "--env needs a file" 2 ;;
+      --) shift; break ;;
+      *) die "unknown option $1 (try -h)" 2 ;;
+    esac
+  done
+  rest=("$@")
+  repo=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || die "not a git repo; use --repo DIR"
+}
+
+main() {
+  local cmd=${1:-} tmp branch base key value rc=0
+  [ $# -eq 0 ] || shift
+  case "$cmd" in
+    start)
+      options "$@"
+      [ ${#rest[@]} -gt 0 ] || die "no command after --" 2
+      [ -r "$env_file" ] || die "can't read $env_file"
+      branch=$(git -C "$repo" symbolic-ref --quiet --short HEAD) || die "the repo isn't on a branch"
+      base=$(git -C "$repo" rev-parse --verify HEAD) || die "the repo has no commits"
+      [ -z "$(git -C "$repo" status --porcelain)" ] || echo "note: uncommitted changes stay here; the run gets $branch as last committed" >&2
+      tmp=$(mktemp -d)
+      # shellcheck disable=SC2064
+      trap "rm -rf '$tmp'" EXIT
+      git -C "$repo" bundle create --quiet "$tmp/repo.bundle" "refs/heads/$branch"
+      root_run env < "$env_file"
+      root_run start --branch "$branch" --base "$base" -- "${rest[@]}" < "$tmp/repo.bundle"
+      ;;
+    result)
+      options "$@"
+      branch="" base=""
+      while read -r key value; do case "$key" in branch) branch=$value ;; base) base=$value ;; esac; done < <(root_run info)
+      [ -n "$branch" ] && [ -n "$base" ] || die "there is no run to take a result from" 4
+      tmp=$(mktemp -d)
+      # shellcheck disable=SC2064
+      trap "rm -rf '$tmp'" EXIT
+      root_run result > "$tmp/result.bundle" || exit $?
+      check_bundle "$repo" "$tmp/result.bundle" "$branch" "$base" || rc=$?
+      [ "$rc" = 0 ] || exit "$rc"
+      printf 'look:  git log -p %s..refs/agent-sandbox/%s\nmerge: git merge refs/agent-sandbox/%s\n' "${base:0:12}" "$branch" "$branch"
+      ;;
+    wait) while [ "$(root_run status)" = active ]; do sleep 2; done; root_run status ;;
+    status | logs | stop | clean) [ $# -eq 0 ] || die "$cmd takes no arguments" 2; root_run "$cmd" ;;
+    -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0" ;;
+    *) die "usage: agent-sandbox start|status|wait|logs|stop|result|clean (try -h)" 2 ;;
+  esac
+}
+# tests/unit.sh loads this file for check_bundle
+[[ ${BASH_SOURCE[0]} != "$0" ]] || main "$@"
