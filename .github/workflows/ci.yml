@@ -35,7 +35,7 @@ jobs:
     name: Every promise, attacked (${{ matrix.os }})
     needs: static
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +45,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Packages the tests use
-        run: sudo apt-get update -q && sudo apt-get install -yq nftables openssh-server cron at python3 util-linux-extra
+        run: sudo apt-get update -q && sudo apt-get install -yq nftables openssh-server cron at python3 util-linux-extra systemd-coredump
       - name: Install, attack every promise, wipe, remove
         run: |
           set -o pipefail

@@ -121,7 +121,8 @@ logs() {
 
 result() {
   local f=$SANDBOX_HOME/.sandbox/result.bundle max=$((MAX_BUNDLE_MB * 1048576)) size
-  # as the account and never as root: a link in its place reaches only what a run could read anyway
+  # as the account and never as root, so a link in its place can't reach root's files. It can reach files
+  # that a run doesn't see but every account may read; those go to the owner, who may read them too.
   local as=(setpriv --reuid "$uid" --regid "$gid" --clear-groups --no-new-privs --)
   lock 10
   ! is_active || die "the run is still going" 75

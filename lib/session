@@ -1,7 +1,8 @@
 #!/bin/bash -p
 # Runs as the sandbox account, inside the sandbox that agent-sandbox-run.service describes.
 #   session run       unpack the repo in ~/work and become the command
-#   session collect   after the run, however it ended: pack its new commits as one bundle
+#   session collect   after the run, however it ended: pack its new commits as one bundle. The run's
+#                     programs are gone by then and must not come back: git settings can name programs
 # tests/unit.sh runs it as a normal user, with the two folders below set to its own.
 set -euo pipefail
 IN=${SESSION_IN:-/var/lib/agent-sandbox/in}
@@ -30,13 +31,23 @@ case "${1:-}" in
     exec "${cmd[@]}"
     ;;
   collect)
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
     cd "$HOME/work" 2>/dev/null || { say "no repo to collect from"; exit 0; }
+    # only these three questions go to the run's repo; none of them starts a program
     tip=$(git rev-parse --verify --quiet "refs/heads/$branch") || { say "branch $branch is gone; nothing to collect"; exit 0; }
-    [ -z "$(git status --porcelain 2>/dev/null)" ] || say "there are uncommitted changes; only commits on $branch are given back"
+    objects=$(git rev-parse --path-format=absolute --git-path objects)
+    format=$(git rev-parse --show-object-format)
+    cd /
     [ "$tip" != "$base" ] || { say "no new commits on $branch"; exit 0; }
-    mkdir -p "$HOME/.sandbox"
-    git bundle create --quiet "$HOME/.sandbox/result.bundle" "$base..refs/heads/$branch"
-    say "packed $(git rev-list --count "$base..$tip") new commit(s) on $branch"
+    # the packing happens in a new repo that borrows the objects and none of the settings
+    pack=$(mktemp -d)
+    git init --quiet --bare --template= --object-format="$format" "$pack"
+    mkdir -p "$pack/objects/info" "$HOME/.sandbox"
+    echo "$objects" > "$pack/objects/info/alternates"
+    git --git-dir="$pack" update-ref "refs/heads/$branch" "$tip"
+    git --git-dir="$pack" bundle create --quiet "$HOME/.sandbox/result.bundle" "$base..refs/heads/$branch"
+    say "packed $(git --git-dir="$pack" rev-list --count "$base..$tip") new commit(s) on $branch; uncommitted changes are not given back"
+    rm -rf "$pack"
     ;;
   *) echo "usage: session run|collect" >&2; exit 2 ;;
 esac

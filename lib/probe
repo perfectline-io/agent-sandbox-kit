@@ -19,9 +19,9 @@ for d in /etc /usr/local/bin /opt /var /var/lib /var/lib/agent-sandbox /var/lib/
 done
 for d in "$HOME" /tmp /var/tmp /dev/shm; do see works "can write in $d" can_write "$d"; done
 see other-processes "process 1 is hidden" test ! -e /proc/1/status
-see host-sockets "no Docker socket" test ! -e /run/docker.sock
-see host-sockets "no D-Bus socket" test ! -e /run/dbus
-see host-sockets "/run/user is empty" empty /run/user
+no_sockets() { [ -z "$(find /run -type s 2>/dev/null)" ]; }
+see host-sockets "no socket anywhere in /run" no_sockets
+see wiped "no core dumps" test "$(ulimit -H -c)" = 0
 for f in memory.max memory.swap.max pids.max cpu.max; do echo "cap $f $(cat "/sys/fs/cgroup/agentsandbox.slice/$f" 2>/dev/null)"; done
 
 try_connect() {

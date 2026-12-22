@@ -18,7 +18,10 @@ table() {
 }
 
 case "${1:-}" in
-  apply) rules=$(table); nft -f - <<< "$rules" ;; # one transaction: there is never a moment without rules
+  apply)
+    rules=$(table)
+    nft -f - <<< "$rules" # one transaction: there is never a moment without rules
+    nft -s list table inet agent_sandbox > "$STATE/state/rules" ;; # as nft prints it, for check to compare
   print) table ;;
   remove) nft delete table inet agent_sandbox 2>/dev/null || true ;;
   *) die "usage: net-rules apply|print|remove" 2 ;;

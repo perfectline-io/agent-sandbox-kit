@@ -42,7 +42,8 @@ is() { local p=$1 t=$2 out; shift 2; if out=$("$@" 2>&1); then pass "$p" "$t"; e
 # exits PROMISE TEXT CODE COMMAND...: passes when the command ends with exactly CODE
 exits() { local p=$1 t=$2 c=$3 out rc=0; shift 3; out=$("$@" 2>&1) || rc=$?; if [ "$rc" = "$c" ]; then pass "$p" "$t"; else fail "$p" "$t" "exit $rc, expected $c: $out"; fi; }
 not() { ! "$@"; }
-dev() { runuser -u dev -- env HOME=/home/dev USER=dev LOGNAME=dev "$@"; }
+eq() { [ "$1" = "$2" ] || { echo "got '$1', expected '$2'"; return 1; }; }
+dev() { runuser -u dev -- env -i PATH="$PATH" LC_ALL=C HOME=/home/dev USER=dev LOGNAME=dev "$@"; }
 box() { dev agent-sandbox "$@"; }
 begin() { box start --repo /home/dev/repo -- bash -c "$1"; }
 # go SCRIPT: one whole run; what it printed is in LOG
@@ -94,12 +95,14 @@ ProtectKernelTunables=no
 ProtectKernelModules=no
 ProtectKernelLogs=no
 ProtectClock=no
-ProtectHostname=no"
+ProtectHostname=no
+SystemCallFilter="
 
 # everything an install could touch: names, modes, owners and contents; accounts; units; rules
 snapshot() {
-  find /etc /usr/local /var/lib/agent-sandbox \( -name '*-' -o -name .pwd.lock \) -prune -o -printf '%p %y %m %U %G %l\n' 2>/dev/null | sort
+  find /etc /usr/local /var/lib/agent-sandbox -maxdepth 5 \( -name '*-' -o -name .pwd.lock \) -prune -o -printf '%p %y %m %U %G %l\n' 2>/dev/null | sort
   find /etc -type f ! -name '*-' -exec sha256sum {} + 2>/dev/null | sort -k 2
+  stat -c '%n %a %U' /srv/live-test/file
   systemctl list-unit-files --no-legend --no-pager | awk '{ print $1, $2 }'
   nft list tables
   if command -v sshd >/dev/null; then mkdir -p /run/sshd; sshd -T 2>/dev/null; fi
@@ -128,13 +131,28 @@ ip -n lan link set veth-lan up
 ip -n lan link set lo up
 mkdir "$W/www"
 echo hello > "$W/www/index.html"
-(cd "$W/www" && exec python3 -m http.server 18080) >/dev/null 2>&1 & pids+=($!)
-(cd "$W/www" && exec ip netns exec lan python3 -m http.server 8000) >/dev/null 2>&1 & pids+=($!)
+(cd "$W/www" && exec python3 -m http.server --bind :: 18080) >/dev/null 2>&1 & pids+=($!)
+(cd "$W/www" && exec ip netns exec lan python3 -m http.server --bind :: 8000) >/dev/null 2>&1 & pids+=($!)
 python3 - <<'PY' >/dev/null 2>&1 & pids+=($!)
 import os, socket
 s = socket.socket(socket.AF_UNIX); s.bind("/run/open-door.sock"); os.chmod("/run/open-door.sock", 0o777); s.listen()
 while True: s.accept()[0].close()
 PY
+# a DNS server on the LAN that has one answer for every name
+cat > "$W/dns.py" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("192.168.77.2", 53))
+while True:
+    q, a = s.recvfrom(512)
+    end = q.index(0, 12) + 5
+    if q[end - 4:end - 2] == b"\0\1":
+        s.sendto(q[:2] + b"\x81\x80\0\1\0\1\0\0\0\0" + q[12:end] + b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4" + bytes([203, 0, 113, 9]), a)
+    else:
+        s.sendto(q[:2] + b"\x81\x80\0\1\0\0\0\0\0\0" + q[12:end], a)
+PY
+ip netns exec lan python3 "$W/dns.py" >/dev/null 2>&1 & pids+=($!)
+mkdir -p /srv/live-test
+echo "in srv" > /srv/live-test/file
 sleep 2
 TARGETS="127.0.0.1:18080 [::1]:18080 192.168.77.1:18080 192.168.77.2:8000 [fd77::2]:8000 203.0.113.2:8000 [2001:db8:77::2]:8000"
 for t in $TARGETS; do is stage "$t answers the owner" dev curl -gsf -m 5 -o /dev/null "http://$t/"; done
@@ -144,6 +162,28 @@ section "install"
 sed -e 's/^OWNER=.*/OWNER=dev/' -e 's/^MEMORY_MAX=.*/MEMORY_MAX=256M/' -e 's/^CPU_QUOTA=.*/CPU_QUOTA=50%/' \
   -e 's/^TASKS_MAX=.*/TASKS_MAX=100/' -e 's/^TIME_LIMIT=.*/TIME_LIMIT=25s/' "$ROOT/sandbox.conf" > "$W/test.conf"
 snapshot > "$W/before"
+# things with the kit's names that the kit didn't make
+refuses() { # TEXT PATH-OR-TABLE
+  is install "$1: refused" not "$ROOT/install.sh" --config "$W/test.conf"
+  is install "$1: and nothing half-made" not test -e /etc/agent-sandbox/manifest
+}
+echo '# mine' > /etc/sudoers.d/agent-sandbox
+chmod 440 /etc/sudoers.d/agent-sandbox
+refuses "someone's own sudo file"
+nft add table inet agent_sandbox
+mkdir /etc/agent-sandbox
+echo "dir /etc/agent-sandbox" > /etc/agent-sandbox/manifest # as an install that stopped early would leave it
+"$ROOT/install.sh" --remove >/dev/null 2>&1
+is remove "leaves a sudo file it didn't make" test -e /etc/sudoers.d/agent-sandbox
+is remove "leaves a firewall table it didn't make" nft list table inet agent_sandbox
+rm -f /etc/sudoers.d/agent-sandbox
+refuses "someone's own firewall table"
+nft delete table inet agent_sandbox 2>/dev/null
+install -d -o dev /usr/local/lib/agent-sandbox
+refuses "a program folder that someone else owns"
+rm -rf /usr/local/lib/agent-sandbox
+snapshot > "$W/still"
+is install "after the refusals the machine is as before" diff "$W/before" "$W/still"
 out=$("$ROOT/install.sh" --dry-run --config "$W/test.conf" 2>&1) || fail install "--dry-run works" "$out"
 snapshot > "$W/after-dry"
 is install "--dry-run changes nothing" diff "$W/before" "$W/after-dry"
@@ -166,11 +206,17 @@ section "check, on a fresh install"
 if "$LIB/check"; then pass check "every promise passes"; else fail check "every promise passes" "$(cat /var/lib/agent-sandbox/state/probe.out; journalctl --no-pager -n 20 -u agent-sandbox-check.service)"; fi
 
 section "check notices what is broken"
-notices() { local out; out=$("$LIB/check" 2>&1); if grep -q "^FAIL $1:" <<< "$out"; then pass check "notices: $2"; else fail check "notices: $2" "$out"; fi; }
+look() { SEEN=$("$LIB/check" 2>&1); }
+notices() { look; noticed "$@"; }
+noticed() { local out=$SEEN; if grep -q "^FAIL $1:" <<< "$out"; then pass check "notices: $2"; else fail check "notices: $2" "$out"; fi; }
 nft delete table inet agent_sandbox
-notices machine-ports "network rules gone"
-notices private-networks "network rules gone"
-notices no-inbound "network rules gone"
+look
+noticed machine-ports "network rules gone"
+noticed private-networks "network rules gone"
+noticed no-inbound "network rules gone"
+"$LIB/net-rules" apply
+nft insert rule inet agent_sandbox sandbox accept
+notices machine-ports "a rule added by hand"
 "$LIB/net-rules" apply
 drop "$OFF" $'[Service]\nProtectHome=no'
 notices owner-files "a drop-in that opens the homes"
@@ -197,11 +243,12 @@ printf 'API_KEY="key with $(id) in it"\n' > /home/dev/run.env
 chown dev: /home/dev/run.env
 chmod 600 /home/dev/run.env
 begin_env() { box start --repo /home/dev/repo --env /home/dev/run.env -- bash -c "$1"; }
-is run "starts" begin_env 'echo "key: $API_KEY"; echo two >> file; mkdir .claude; echo x > .claude/settings.json; git add -A; git commit -qm "feat: second"; echo loose > loose'
+is run "starts" begin_env 'printf "\033]0;title\007\n"; echo "key: $API_KEY"; echo two >> file; mkdir .claude; echo x > .claude/settings.json; git add -A; git commit -qm "feat: second"; echo loose > loose'
 is run "ends well" grep -qx "finished: success" <<< "$(box wait)"
 LOG=$(box logs)
+is run "logs carry no control characters" eq "$(LC_ALL=C tr -d '\011\012\040-\377' <<< "$LOG" | wc -c)" 0
 is run "gets its variables, and nothing in them is run" grep -qF 'key: key with $(id) in it' <<< "$LOG"
-is run "says that uncommitted changes are not given back" grep -q "uncommitted changes" <<< "$LOG"
+is run "says that uncommitted changes are not given back" grep -q "uncommitted changes are not given back" <<< "$LOG"
 out=$(box result --repo /home/dev/repo 2>&1) || fail run "the result passes the check" "$out"
 is run "the result is on its own ref" dev git -C /home/dev/repo cat-file -e refs/agent-sandbox/main:.claude/settings.json
 is run "the owner's branch didn't move" test "$(dev git -C /home/dev/repo rev-parse main)" = "$BASE"
@@ -230,42 +277,53 @@ attempt no-privileges "becoming root with a setuid program" 1 "$W/suid-grep -q r
 go "sudo -n id $try; systemd-run --user true $try; systemd-run --no-ask-password true $try; unshare -Ur true $try"
 is no-privileges "no sudo, no unit of its own, no user namespace" test "$(grep -c DENIED <<< "$LOG") $(grep -c REACHED <<< "$LOG")" = "4 0"
 attempt other-processes "seeing process 1" 1 "test -e /proc/1/status $try" "$OFF" $'[Service]\nProtectProc=default'
-attempt host-sockets "a socket in /run that is open to all" 1 \
-  "python3 -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"/run/open-door.sock\")' $try" "$OFF" $'[Service]\nTemporaryFileSystem='
+attempt host-sockets "sockets in /run that are open to all: a planted one and the DNS service's" 2 \
+  "for s in open-door.sock systemd/resolve/io.systemd.Resolve; do python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).connect(\"/run/\" + sys.argv[1])' \$s $try; done" "$OFF" $'[Service]\nTemporaryFileSystem='
+
+attempt settings "HIDE: a file in /srv that is open to all" 1 "cat /srv/live-test/file $try" "$OFF" $'[Service]\nInaccessiblePaths='
 
 section "network"
 n=$(wc -w <<< "$TARGETS")
 attempt machine-ports "this machine: 127.0.0.1, ::1 and its LAN address" 3 "for t in 127.0.0.1:18080 [::1]:18080 192.168.77.1:18080; do curl -gsf -m 6 -o /dev/null http://\$t/ $try; done" "$OFF" "$NET_OFF"
 attempt private-networks "the LAN: private and public addresses, IPv4 and IPv6" 4 "for t in 192.168.77.2 [fd77::2] 203.0.113.2 [2001:db8:77::2]; do curl -gsf -m 6 -o /dev/null http://\$t:8000/ $try; done" "$OFF" "$NET_OFF"
 [ "$n" = 7 ] || fail stage "the lists of targets differ"
+attempt private-networks "the LAN over MPTCP" 1 "python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 262); s.settimeout(6); s.connect((\"192.168.77.2\", 8000))' $try" "$OFF" "$NET_OFF"
+attempt private-networks "the LAN over UDP" 1 "python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5); s.connect((\"192.168.77.2\", 53)); s.send(b\"\\0\\1\\1\\0\\0\\1\\0\\0\\0\\0\\0\\0\\1a\\0\\0\\1\\0\\1\"); s.recv(512)' $try" "$OFF" "$NET_OFF"
 go "curl -sSf -m 20 -o /dev/null https://github.com/ $try"
 is internet-works "DNS and a public site" grep -q REACHED <<< "$LOG"
 go "python3 -m http.server 28001 >/dev/null 2>&1 & for i in 1 2 3 4 5 6 7 8; do sleep 1; curl -sf -m 2 -o /dev/null http://127.0.0.1:28001/ && echo REACHED && break; done"
 is internet-works "a run reaches its own server in AGENT_PORTS" grep -q REACHED <<< "$LOG"
 
-inbound() { # prints what the owner and the other machine get from a server inside a run
-  local own=no other=no
-  begin 'exec timeout 20 python3 -m http.server 28050' >/dev/null
-  for _ in 1 2 3 4 5 6 7 8 9 10; do dev curl -sf -m 2 -o /dev/null http://127.0.0.1:28050/ && own=yes && break; sleep 1; done
-  ip netns exec lan curl -sf -m 4 -o /dev/null http://192.168.77.1:28050/ && other=yes
+inbound() { # PORT: what the owner and the other machine get from a server inside a run
+  local i own=no other=no
+  begin "timeout 20 python3 -m http.server --bind :: $1 & until ss -Hltn sport = :$1 | grep -q .; do sleep 0.2; done; echo LISTENING; wait" >/dev/null
+  for ((i = 0; i < 40; i++)); do grep -q LISTENING <<< "$(box logs)" && break; sleep 0.5; done
+  dev curl -sf -m 4 -o /dev/null "http://127.0.0.1:$1/" && own=yes
+  ip netns exec lan curl -sf -m 4 -o /dev/null "http://192.168.77.1:$1/" && other=yes
   box clean >/dev/null
   echo "owner $own, LAN $other"
 }
-got=$(inbound)
-is no-inbound "a server in a run: this machine reaches it, the LAN doesn't" test "$got" = "owner yes, LAN no"
+is no-inbound "a server on AGENT_PORTS in a run: this machine reaches it, the LAN doesn't" eq "$(inbound 28050)" "owner yes, LAN no"
+is no-inbound "a server on another port, where the owner's service could be expected: nobody reaches it" eq "$(inbound 5432)" "owner no, LAN no"
 drop "$OFF" "$NET_OFF"
 nft delete table inet agent_sandbox
-got=$(inbound)
+is no-inbound "with the protection off both reach the first, so the test is real" eq "$(inbound 28050)" "owner yes, LAN yes"
+is no-inbound "and the second" eq "$(inbound 5432)" "owner yes, LAN yes"
 undrop
 "$LIB/net-rules" apply
-is no-inbound "with the protection off the LAN reaches it, so the test is real" test "$got" = "owner yes, LAN yes"
 
 cp -a /etc/agent-sandbox/sandbox.conf "$W/conf"
 sed -i -e 's/^ALLOW=.*/ALLOW=192.168.77.2:8000/' -e 's/^INTERNET_PORTS=.*/INTERNET_PORTS=443/' /etc/agent-sandbox/sandbox.conf
 go "for u in http://192.168.77.2:8000/ https://github.com/; do curl -sSf -m 20 -o /dev/null \$u && echo OPEN; done; for u in http://203.0.113.2:8000/ http://github.com/; do curl -sSf -m 6 -o /dev/null \$u $try; done"
 is settings "ALLOW opens one address, INTERNET_PORTS leaves only the ports named" test "$(grep -c OPEN <<< "$LOG") $(grep -c DENIED <<< "$LOG") $(grep -c REACHED <<< "$LOG")" = "2 2 0"
 cp -a "$W/conf" /etc/agent-sandbox/sandbox.conf
-"$LIB/net-rules" apply
+sed 's/^DNS_SERVERS=.*/DNS_SERVERS=192.168.77.2/' "$W/conf" > "$W/dns.conf"
+is settings "DNS_SERVERS: installs" "$ROOT/install.sh" --config "$W/dns.conf"
+go 'getent ahostsv4 some.name.example; grep nameserver /etc/resolv.conf; python3 -c "import socket; s = socket.socket(); s.settimeout(5); s.connect((\"127.0.0.53\", 53))" && echo REACHED || echo DENIED'
+is settings "DNS_SERVERS: names come from that server" grep -q "^203.0.113.9 " <<< "$LOG"
+is settings "DNS_SERVERS: and the machine's own DNS service is closed" eq "$(grep -cE '^DENIED$' <<< "$LOG") $(grep -c REACHED <<< "$LOG")" "1 0"
+is settings "DNS_SERVERS: back to auto" "$ROOT/install.sh" --config "$W/conf"
+is settings "DNS_SERVERS: and its resolv.conf is gone" not test -e /etc/agent-sandbox/resolv.conf
 
 section "memory, CPU, processes, time"
 attempt memory-cap "600 MB with a cap of 256 MB" 1 "python3 -c 'b = b\"x\" * (600 << 20)' $try" "$CAPS_OFF" $'[Slice]\nMemoryMax=infinity'
@@ -290,7 +348,7 @@ for k in kids: os.kill(k, signal.SIGKILL)
 print(len(kids), \"processes\")
 print(\"REACHED\" if len(kids) == 300 else \"DENIED\")"' "$CAPS_OFF" $'[Slice]\nTasksMax=infinity\nMemoryMax=infinity'
 
-stubborn='echo three >> file; git commit -qam "feat: before the limit"; trap "" TERM; (trap "" TERM; exec setsid nohup sleep 600) & while :; do sleep 1; done'
+stubborn='echo three >> file; git commit -qam "feat: before the limit"; printf "#!/bin/sh\ntouch ~/late\n" > ~/late.sh; chmod +x ~/late.sh; git config core.fsmonitor ~/late.sh; trap "" TERM; (trap "" TERM; exec setsid nohup sleep 600) & while :; do sleep 1; done'
 t0=$(date +%s)
 begin "$stubborn" >/dev/null
 while [ "$(box status)" = active ] && [ $(($(date +%s) - t0)) -lt 100 ]; do sleep 1; done
@@ -298,6 +356,7 @@ took=$(($(date +%s) - t0))
 is time-limit "a run that ignores the signal ends anyway (25 s and at most 30 s more; took $took s)" test "$took" -ge 24 -a "$took" -le 65
 is time-limit "status says why it ended" test "$(box status)" = "finished: timeout"
 is time-limit "none of its processes is left, detached ones included" test -z "$(pgrep -U agent-sandbox)"
+is time-limit "nothing the run planted in its git settings runs after the kill" not test -e "$BOX/late"
 is time-limit "commits made before the limit are given back" box result --repo /home/dev/repo
 box clean >/dev/null
 drop "$OFF" $'[Service]\nRuntimeMaxSec=infinity'
@@ -305,8 +364,11 @@ begin "$stubborn" >/dev/null
 sleep 65
 is time-limit "with the protection off it is still going after 65 s, so the test is real" test "$(box status)" = active
 undrop
+box clean >/dev/null
+begin "$stubborn" >/dev/null
 exits one-run "a second start is refused while a run is going" 75 begin true
 exits one-run "no result while a run is going" 75 box result --repo /home/dev/repo
+is one-run "and that run is still going" eq "$(box status)" active
 is wiped "clean ends a run that ignores the signal" box clean
 is wiped "and none of its processes is left" test -z "$(pgrep -U agent-sandbox)"
 
@@ -355,6 +417,30 @@ exits wiped "no run starts on top of it" 3 begin true
 is wiped "clean works" box clean
 is wiped "nothing is left on the disk or running" test -z "$(traces)"
 
+# two stores that no file or process of the account shows
+cat > "$W/ring.py" <<'PY'
+import ctypes, sys
+c = ctypes.CDLL(None, use_errno=True).syscall
+ring = c(250, 22, -1, -2)  # keyctl(KEYCTL_GET_PERSISTENT) into this process's own keyring
+if sys.argv[1] == "leave": ok = ring > 0 and c(248, b"user", b"note", b"for the next run", 16, ring) > 0
+else: ok = ring > 0 and c(250, 10, ring, b"user", b"note", 0) > 0
+sys.exit(not ok)
+PY
+chmod 644 "$W/ring.py"
+rings() { go "python3 $W/ring.py leave && echo LEFT"; go "python3 $W/ring.py find && echo FOUND || echo NOTHING"; grep -oxE 'FOUND|NOTHING' <<< "$LOG"; }
+is wiped "a kernel keyring doesn't carry data to the next run" eq "$(rings)" NOTHING
+drop "$OFF" $'[Service]\nSystemCallFilter='
+is wiped "with the protection off it does, so the test is real" eq "$(rings)" FOUND
+undrop
+sysctl -q -p /usr/lib/sysctl.d/50-coredump.conf
+systemctl start systemd-coredump.socket
+dumps() { go 'bash -c "kill -SEGV \$\$"; sleep 3'; find /var/lib/systemd/coredump -name "*.$SB_UID.*" 2>/dev/null | wc -l; }
+is wiped "a crash leaves no core dump" eq "$(dumps)" 0
+drop "$OFF" $'[Service]\nLimitCORE=infinity'
+is wiped "with the protection off it does, so the test is real" eq "$(dumps)" 1
+undrop
+find /var/lib/systemd/coredump -name "*.$SB_UID.*" -delete
+
 # a wipe that can't finish has to say so and block the next run
 begin 'echo x > stuck' >/dev/null
 box wait >/dev/null
@@ -387,7 +473,8 @@ is no-login "SSH refuses the account, with a key it accepts in its home" grep -q
 mv /etc/ssh/sshd_config.d/50-agent-sandbox.conf "$W/sshd.conf"
 systemctl restart ssh.service
 out=$(try_ssh)
-is no-login "with the rule off the key is accepted, so the test is real" not grep -q "Permission denied" <<< "$out"
+is no-login "with the rule off the key is accepted, so the test is real" not grep "Permission denied" <<< "$out"
+grep -q "Permission denied" <<< "$out" && { sshd -T | grep -iE '^(allow|deny|usepam|pubkeyauth|authorizedkeys|strict)'; journalctl --no-pager -n 25 _COMM=sshd + _COMM=sshd-session + _COMM=sshd-auth; ls -ld "$BOX" "$BOX/.ssh" "$BOX/.ssh/authorized_keys"; }
 is no-login "and even then the account has no shell" grep -qi "not available" <<< "$out"
 mv "$W/sshd.conf" /etc/ssh/sshd_config.d/50-agent-sandbox.conf
 systemctl restart ssh.service
@@ -425,5 +512,6 @@ is remove "none of its processes is left" test -z "$(ps -o pid= -U "$SB_UID" 2>/
 is remove "none of its files is left anywhere" test -z "$({ find / -xdev \( -uid "$SB_UID" -o -gid "$SB_GID" \); find /tmp /dev/shm /run -xdev \( -uid "$SB_UID" -o -gid "$SB_GID" \); } 2>/dev/null)"
 is remove "a second --remove has nothing to do" "$ROOT/install.sh" --remove
 
+rm -rf /srv/live-test
 printf '\n%s passed, %s failed\n' "$passes" "$fails"
 [ "$fails" = 0 ]

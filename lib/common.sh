@@ -12,6 +12,7 @@ SANDBOX_HOME=$STATE/home              # the only lasting folder a run can write 
 RUN_UNIT=agent-sandbox-run.service
 NET_UNIT=agent-sandbox-net.service
 CHECK_UNIT=agent-sandbox-check.service
+RESOLV=$ETC/resolv.conf                # only with DNS_SERVERS other than auto
 SLICE=agentsandbox.slice              # no dash: systemd would read "agent-sandbox" as a child of "agent"
 SUDOERS=/etc/sudoers.d/agent-sandbox
 SSHD_CONF=/etc/ssh/sshd_config.d/50-agent-sandbox.conf
@@ -92,9 +93,10 @@ to_bytes() { case "$1" in *G) echo $((${1%G} * 1073741824)) ;; *M) echo $((${1%M
 # --- network rules -----------------------------------------------------------------------------
 
 # Every range that isn't the public internet. 100.64.0.0/10 is also what Tailscale uses, and
-# fc00::/7 holds its IPv6 range. The 64:ff9b:: lines are the private IPv4 ranges as a NAT64 gateway
+# fc00::/7 holds its IPv6 range. 168.63.129.16 is public, but on Azure it is the platform's own
+# service for the machine. The 64:ff9b:: lines are the private IPv4 ranges as a NAT64 gateway
 # would see them; 2001::/32 and 2002::/16 are old tunnels that can carry private IPv4 addresses.
-PRIVATE4="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4"
+PRIVATE4="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 168.63.129.16 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4"
 PRIVATE6="::/96 ::ffff:0:0/96 64:ff9b::a00:0/104 64:ff9b::ac10:0/108 64:ff9b::c0a8:0/112 64:ff9b::6440:0/106 64:ff9b::a9fe:0/112 64:ff9b::7f00:0/104 64:ff9b:1::/48 2001::/32 2002::/16 fc00::/7 fe80::/10 fec0::/10 ff00::/8"
 
 # resolv_servers < /etc/resolv.conf: the DNS servers it names.
@@ -130,10 +132,12 @@ table inet agent_sandbox {
   set private4 { type ipv4_addr; flags interval; auto-merge; elements = { $(_join "${p4[@]}") }; }
   set private6 { type ipv6_addr; flags interval; auto-merge; elements = { $(_join "${p6[@]}") }; }
   chain sandbox {
-    # an answer to a connection someone else opened: fine on this machine, never to another one
-    ct direction reply oifname != "lo" counter name blocked_inbound reject with icmpx admin-prohibited
-    ct direction reply accept
+    # an answer to a connection someone else opened: never to another machine
+    ct direction reply oifname != "lo" counter name blocked_inbound reject with icmpx type admin-prohibited
 END
+  # answers on this machine only from AGENT_PORTS, so a run can't stand in for a service of the owner's
+  [ -z "$AGENT_PORTS" ] || echo "    ct direction reply tcp sport $AGENT_PORTS accept"
+  echo '    ct direction reply counter name blocked_inbound reject with icmpx type admin-prohibited'
   for x in $dns; do
     if is_ip4 "$x"; then echo "    ip daddr $x meta l4proto { tcp, udp } th dport 53 accept"
     elif is_ip6 "$x"; then echo "    ip6 daddr $x meta l4proto { tcp, udp } th dport 53 accept"; fi
@@ -148,16 +152,16 @@ END
   done
   cat <<END
     # everything else on this machine: its LAN and VPN addresses are reached over lo too
-    oifname "lo" counter name blocked_machine reject with icmpx admin-prohibited
-    ip daddr @private4 counter name blocked_private reject with icmpx admin-prohibited
-    ip6 daddr @private6 counter name blocked_private reject with icmpx admin-prohibited
+    oifname "lo" counter name blocked_machine reject with icmpx type admin-prohibited
+    ip daddr @private4 counter name blocked_private reject with icmpx type admin-prohibited
+    ip6 daddr @private6 counter name blocked_private reject with icmpx type admin-prohibited
 END
   case "$INTERNET_PORTS" in
     all) echo "    accept" ;;
-    none) echo "    counter name blocked_port reject with icmpx admin-prohibited" ;;
+    none) echo "    counter name blocked_port reject with icmpx type admin-prohibited" ;;
     *) # shellcheck disable=SC2086 # a list of ports
       echo "    meta l4proto { tcp, udp } th dport { $(_join $INTERNET_PORTS) } accept"
-      echo "    counter name blocked_port reject with icmpx admin-prohibited" ;;
+      echo "    counter name blocked_port reject with icmpx type admin-prohibited" ;;
   esac
   cat <<END
   }
@@ -257,9 +261,14 @@ ProtectHome=tmpfs
 PrivateTmp=yes
 TemporaryFileSystem=/dev/shm:rw,nosuid,nodev,mode=1777,size=1G
 TemporaryFileSystem=/run:ro
-BindReadOnlyPaths=-/run/systemd/resolve -/run/resolvconf -/run/NetworkManager/resolv.conf
 InaccessiblePaths=-/var/spool/cron -/var/mail
 END
+  # single files, never their folders: those hold sockets of the services that write them
+  if [ "$DNS_SERVERS" = auto ]; then
+    echo "BindReadOnlyPaths=-/run/systemd/resolve/stub-resolv.conf -/run/systemd/resolve/resolv.conf -/run/resolvconf/resolv.conf -/run/NetworkManager/resolv.conf"
+  else
+    echo "BindReadOnlyPaths=$RESOLV:$(readlink -m /etc/resolv.conf)"
+  fi
   for x in $HIDE; do echo "InaccessiblePaths=-$x"; done
   cat <<END
 
@@ -272,6 +281,11 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallArchitectures=native
 LockPersonality=yes
 RestrictRealtime=yes
+# kernel keyrings belong to the account's number, not to a process or a file, so they would outlive a wipe
+SystemCallFilter=~@keyring
+SystemCallErrorNumber=EPERM
+# core dumps are stored by root, where the wipe doesn't look
+LimitCORE=0
 
 # the rest of the machine
 ProtectProc=invisible
@@ -287,6 +301,11 @@ ProtectHostname=yes
 END
 }
 
+render_resolv() {
+  echo "# Made by agent-sandbox-kit from DNS_SERVERS in $CONF. A run sees this as its /etc/resolv.conf."
+  # shellcheck disable=SC2086 # a list of addresses
+  printf 'nameserver %s\n' $DNS_SERVERS
+}
 render_sudoers() {
   printf '# Made by agent-sandbox-kit: %s may run this one root-owned script as root; this file allows nothing else.\n%s ALL=(root) NOPASSWD: %s/run\n' "$OWNER" "$OWNER" "$LIB"
 }

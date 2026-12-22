@@ -5,7 +5,7 @@
 #                         hands over the current branch (committed work only) and starts COMMAND in it
 #   agent-sandbox status  idle, active, or finished and how (success, timeout, exit-code...)
 #   agent-sandbox wait    waits until the run ends
-#   agent-sandbox logs    what the run printed
+#   agent-sandbox logs    what the run printed, without control characters
 #   agent-sandbox stop    ends the run early; its commits are kept
 #   agent-sandbox result [--repo DIR]
 #                         checks the run's commits and puts them in refs/agent-sandbox/BRANCH. It never
@@ -14,6 +14,7 @@
 #
 # --env FILE holds KEY=value lines, an API key for example. The run can read them, and so can
 # anything the run starts. Runs as you; only /usr/local/lib/agent-sandbox/run runs as root, through sudo.
+# shellcheck disable=SC2015 # "A && B || refuse": refuse when either fails, which is the point
 set -euo pipefail
 RUN=/usr/local/lib/agent-sandbox/run
 umask 077
@@ -22,12 +23,18 @@ die() { echo "agent-sandbox: $1" >&2; exit "${2:-1}"; }
 root_run() { sudo -n "$RUN" "$@"; }
 
 # Files that run code, or steer an agent or a CI job, when someone opens or builds the repo.
-RISKY='(^|/)(\.github/|\.gitlab-ci\.yml$|\.circleci/|\.claude/|\.cursor/|\.codex/|\.mcp\.json$|AGENTS\.md$|CLAUDE\.md$|\.vscode/|\.idea/|\.devcontainer/|\.envrc$|\.husky/|lefthook\.ya?ml$|\.pre-commit-config\.yaml$|\.gitattributes$|\.gitmodules$|package\.json$|\.npmrc$|Makefile$|[Jj]ustfile$|Dockerfile$|setup\.py$|conftest\.py$|build\.rs$)'
+RISKY='(^|/)(\.github/|\.gitlab-ci\.yml$|\.circleci/|\.claude/|\.cursor/|\.cursorrules$|\.codex/|\.gemini/|\.mcp\.json$|AGENTS(\.override)?\.md$|CLAUDE(\.local)?\.md$|GEMINI\.md$|\.vscode/|\.idea/|\.devcontainer/|\.envrc$|\.husky/|lefthook\.ya?ml$|\.pre-commit-config\.yaml$|\.gitattributes$|\.gitmodules$|package\.json$|\.npmrc$|\.cargo/config(\.toml)?$|(gnu)?makefile$|justfile$|(docker|container)file$|(docker-)?compose\.ya?ml$|setup\.(py|cfg)$|pyproject\.toml$|conftest\.py$|build\.rs$)'
+
+# NUL-separated names on stdin, one indented line each, with nothing in them a terminal would act on
+printable_names() { tr '\n\0' '?\n' | cat -v | sed 's/^/  /'; }
+# what a run printed, without the control characters that could move the cursor, set the clipboard or
+# rewrite what is on the screen; newlines and tabs stay
+plain_text() { LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C sed 's/\xc2[\x80-\x9f]//g'; }
 
 # check_bundle REPO BUNDLE BRANCH BASE: checks the bundle in a scratch repo, then stores its commits
 # in REPO as refs/agent-sandbox/BRANCH. Nothing reaches REPO before every check has passed.
 check_bundle() {
-  local repo=$1 bundle=$2 branch=$3 base=$4 ref=refs/heads/$3 heads tip objects scratch
+  local repo=$1 bundle=$2 branch=$3 base=$4 ref=refs/heads/$3 heads tip objects format scratch
   # hooks and settings of the repo or the user can't run code during the check
   local g=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false
     -c fetch.fsckObjects=true -c transfer.fsckObjects=true -c fetch.recurseSubmodules=false)
@@ -35,27 +42,34 @@ check_bundle() {
   [[ $heads =~ ^([0-9a-f]{40}|[0-9a-f]{64})\ "$ref"$ ]] || { echo "REFUSED: the bundle must hold $branch and nothing else" >&2; return 1; }
   tip=${BASH_REMATCH[1]}
   "${g[@]}" -C "$repo" cat-file -e "$base^{commit}" 2>/dev/null || { echo "REFUSED: this repo doesn't have the commit the run started from ($base); wrong --repo?" >&2; return 1; }
-  objects=$("${g[@]}" -C "$repo" rev-parse --path-format=absolute --git-path objects)
-  scratch=$(mktemp -d)
+  objects=$("${g[@]}" -C "$repo" rev-parse --path-format=absolute --git-path objects) && format=$("${g[@]}" -C "$repo" rev-parse --show-object-format) \
+    || { echo "REFUSED: couldn't read $repo" >&2; return 1; }
+  scratch=$(mktemp -d) || return 1
   # shellcheck disable=SC2064 # the folder's name as it is now
   trap "rm -rf '$scratch'" RETURN
-  "${g[@]}" init --quiet --bare --object-format="$("${g[@]}" -C "$repo" rev-parse --show-object-format)" "$scratch/check.git"
-  echo "$objects" > "$scratch/check.git/objects/info/alternates"
+  "${g[@]}" init --quiet --bare --object-format="$format" "$scratch/check.git" && echo "$objects" > "$scratch/check.git/objects/info/alternates" \
+    || { echo "REFUSED: couldn't make a scratch repo" >&2; return 1; }
   "${g[@]}" -C "$scratch/check.git" fetch --quiet --no-tags --no-write-fetch-head "$bundle" "$ref:refs/heads/result" \
     || { echo "REFUSED: git found broken or dangerous objects in the bundle" >&2; return 1; }
   [ "$("${g[@]}" -C "$scratch/check.git" rev-parse refs/heads/result)" = "$tip" ] || { echo "REFUSED: the bundle's header and content differ" >&2; return 1; }
   "${g[@]}" -C "$scratch/check.git" merge-base --is-ancestor "$base" "$tip" \
     || { echo "REFUSED: the run rewrote history: its $branch doesn't build on $base" >&2; return 1; }
-  "${g[@]}" -C "$repo" fetch --quiet --no-tags --no-write-fetch-head "$scratch/check.git" "+refs/heads/result:refs/agent-sandbox/$branch"
+  "${g[@]}" -C "$repo" fetch --quiet --no-tags --no-write-fetch-head "$scratch/check.git" "+refs/heads/result:refs/agent-sandbox/$branch" \
+    && [ "$("${g[@]}" -C "$repo" rev-parse --verify --quiet "refs/agent-sandbox/$branch")" = "$tip" ] \
+    || { echo "REFUSED: the commits couldn't be stored as refs/agent-sandbox/$branch; whatever is on that ref now is not this result" >&2; return 1; }
 
   echo "checked: $("${g[@]}" -C "$repo" rev-list --count "$base..$tip") commit(s) on top of ${base:0:12}, stored as refs/agent-sandbox/$branch"
-  local risky links
-  risky=$("${g[@]}" -C "$repo" diff --no-ext-diff --no-textconv --name-only "$base" "$tip" | grep -E "$RISKY" || true)
-  links=$("${g[@]}" -C "$repo" diff --no-ext-diff --no-textconv --raw "$base" "$tip" | awk '$2 == "120000" || $2 == "160000"' | cut -f 2- || true)
-  # shellcheck disable=SC2001 # sed puts the spaces in front of every line
-  if [ -n "$risky" ]; then printf 'read these first, they can run code or steer an agent when the repo is opened or built:\n%s\n' "$(sed 's/^/  /' <<< "$risky")"; fi
-  # shellcheck disable=SC2001
-  if [ -n "$links" ]; then printf 'these are symlinks or submodules, look where they point:\n%s\n' "$(sed 's/^/  /' <<< "$links")"; fi
+  # NUL-separated: in line output git puts unusual names in quotes, and they would slip past the pattern
+  local risky links="" meta mode name changes=("${g[@]}" -C "$repo" diff --no-ext-diff --no-textconv --no-renames -z)
+  "${changes[@]}" --name-only "$base" "$tip" > "$scratch/names" && "${changes[@]}" --raw "$base" "$tip" > "$scratch/raw" \
+    || { echo "couldn't list the changed files; look at all of them" >&2; return 1; }
+  risky=$(LC_ALL=C grep -aziE "$RISKY" "$scratch/names" | printable_names) || true
+  while IFS= read -r -d '' meta && IFS= read -r -d '' name; do
+    read -r _ mode _ <<< "$meta"
+    case "$mode" in 120000 | 160000) links+=$(printf '%s\0' "$name" | printable_names)$'\n' ;; esac
+  done < "$scratch/raw"
+  if [ -n "$risky" ]; then printf 'read these first, they can run code or steer an agent when the repo is opened or built:\n%s\n' "$risky"; fi
+  if [ -n "$links" ]; then printf 'these are symlinks or submodules, look where they point:\n%s' "$links"; fi
   return 0
 }
 
@@ -105,8 +119,9 @@ main() {
       printf 'look:  git log -p %s..refs/agent-sandbox/%s\nmerge: git merge refs/agent-sandbox/%s\n' "${base:0:12}" "$branch" "$branch"
       ;;
     wait) while [ "$(root_run status)" = active ]; do sleep 2; done; root_run status ;;
-    status | logs | stop | clean) [ $# -eq 0 ] || die "$cmd takes no arguments" 2; root_run "$cmd" ;;
-    -h | --help) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0" ;;
+    logs) [ $# -eq 0 ] || die "logs takes no arguments" 2; root_run logs | plain_text ;;
+    status | stop | clean) [ $# -eq 0 ] || die "$cmd takes no arguments" 2; root_run "$cmd" ;;
+    -h | --help) sed -n '2,/^set /{/^# shellcheck/d;/^#/s/^# \{0,1\}//p}' "$0" ;;
     *) die "usage: agent-sandbox start|status|wait|logs|stop|result|clean (try -h)" 2 ;;
   esac
 }

@@ -44,8 +44,18 @@ note() {
   chmod 600 "$MANIFEST.new"
   mv -f "$MANIFEST.new" "$MANIFEST"
 }
+forget() { # forget KIND PATH
+  awk -v k="$1" -v p="$2" '!($1 == k && $2 == p)' "$MANIFEST" > "$MANIFEST.new"
+  chmod 600 "$MANIFEST.new"
+  mv -f "$MANIFEST.new" "$MANIFEST"
+}
+only_roots() { [ "$(stat -c %U "$1")" = root ] && [ -z "$(find "$1" -maxdepth 0 -perm /022)" ]; }
 folder() { # folder PATH MODE
-  if [ -d "$1" ] && [ ! -L "$1" ]; then return 0; fi
+  if [ -d "$1" ] && [ ! -L "$1" ]; then
+    # root runs a script from one of these, so nobody else may be able to swap it
+    [ "$1" = "$SANDBOX_HOME" ] || only_roots "$1" || die "$1 already exists and isn't root's alone"
+    return 0
+  fi
   [ ! -e "$1" ] && [ ! -L "$1" ] || die "$1 is in the way"
   if [ "$1" = "$ETC" ]; then act install -d -o root -g root -m "$2" "$1"; note dir "$1"; else note dir "$1"; act install -d -o root -g root -m "$2" "$1"; fi
 }
@@ -93,16 +103,18 @@ trap 'rm -rf "$work"' EXIT
 # --- remove ------------------------------------------------------------------------------------
 if [ "$mode" = remove ]; then
   if [ ! -f "$MANIFEST" ]; then echo "nothing to remove: $MANIFEST isn't there"; exit 0; fi
+  made_unit() { in_manifest file "$UNIT_DIR/$1"; }
   user=$(awk '$1 == "user" { print $2 }' "$MANIFEST") uid=$(awk '$1 == "user" { print $3 }' "$MANIFEST")
   step "the sudo rule first, so nothing new starts"
-  act rm -f "$SUDOERS"
+  # from here on, touch a thing only when the manifest says that this kit made it
+  if in_manifest file "$SUDOERS"; then act rm -f "$SUDOERS"; fi
   step "stopping the run and wiping the account"
   if [ -n "$user" ] && [ "$(id -u "$user" 2>/dev/null)" = "$uid" ]; then
     if [ -x "$LIB/run" ] && [ -f "$CONF" ]; then act "$LIB/run" clean || echo "install.sh: the wipe failed, see above; going on" >&2; fi
   fi
-  for u in "$RUN_UNIT" "$CHECK_UNIT" "$SLICE"; do act systemctl stop "$u" 2>/dev/null || true; done
-  act systemctl disable --now "$NET_UNIT" 2>/dev/null || true
-  act nft delete table inet agent_sandbox 2>/dev/null || true
+  for u in "$RUN_UNIT" "$CHECK_UNIT" "$SLICE"; do if made_unit "$u"; then act systemctl stop "$u" 2>/dev/null || true; fi; done
+  if made_unit "$NET_UNIT"; then act systemctl disable --now "$NET_UNIT" 2>/dev/null || true; fi
+  if in_manifest table agent_sandbox; then act nft delete table inet agent_sandbox 2>/dev/null || true; fi
   step "the account"
   if [ -n "$user" ] && id "$user" >/dev/null 2>&1; then
     # the same name with another number isn't the account this kit made
@@ -112,7 +124,7 @@ if [ "$mode" = remove ]; then
   fi
   step "files"
   had_sshd=""
-  [ ! -f "$SSHD_CONF" ] || had_sshd=1
+  ! in_manifest file "$SSHD_CONF" || had_sshd=1
   while read -r kind path _; do [ "$kind" != file ] || act rm -f -- "$path"; done < "$MANIFEST"
   if in_manifest dir "$STATE"; then act rm -rf --one-file-system -- "$STATE"; fi
   cp "$MANIFEST" "$work/manifest"
@@ -121,10 +133,12 @@ if [ "$mode" = remove ]; then
     if [ "$kind" = dir ] && [ -d "$path" ]; then act rmdir -- "$path" || echo "install.sh: $path holds files this kit didn't make; left there" >&2; fi
   done
   act systemctl daemon-reload
-  for u in "$RUN_UNIT" "$CHECK_UNIT" "$NET_UNIT"; do act systemctl reset-failed "$u" 2>/dev/null || true; done
+  for u in "$RUN_UNIT" "$CHECK_UNIT" "$NET_UNIT"; do
+    if grep -q "^file $UNIT_DIR/$u " "$work/manifest"; then act systemctl reset-failed "$u" 2>/dev/null || true; fi
+  done
   if [ -n "$had_sshd" ] && command -v sshd >/dev/null; then act sshd_reload || echo "install.sh: sshd -t reports a problem; check /etc/ssh now" >&2; fi
   if [ -n "$dry" ]; then echo "dry run: nothing was changed"; exit 0; fi
-  left=$(while read -r kind path _; do [ "$kind" = user ] || [ ! -e "$path" ] || echo "$path"; done < "$work/manifest")
+  left=$(while read -r kind path _; do case "$kind" in file | dir) [ ! -e "$path" ] || echo "$path" ;; esac; done < "$work/manifest")
   [ -z "$left" ] || { echo "install.sh: still there: $left" >&2; exit 1; }
   echo "removed. Log lines of past runs stay in the system journal."
   exit 0
@@ -152,10 +166,25 @@ old_user=""
 if [ -z "$old_user" ] && { getent passwd "$SANDBOX_USER" || getent group "$SANDBOX_USER"; } >/dev/null; then die "$SANDBOX_USER already exists and isn't from this kit; pick another SANDBOX_USER"; fi
 case "$(systemctl show -P ActiveState "$RUN_UNIT" 2>/dev/null)" in inactive | failed | "") ;; *) die "a run is going; wait for it or stop it first" 75 ;; esac
 
+# before anything is made, so that a clash leaves no half of an install behind
+for f in "$CONF" "$RESOLV" "$SUDOERS" "$SSHD_CONF" "$UNIT_DIR/$SLICE" "$UNIT_DIR/$NET_UNIT" "$UNIT_DIR/$RUN_UNIT" "$UNIT_DIR/$CHECK_UNIT" /usr/local/bin/agent-sandbox /usr/local/bin/run-limited; do
+  if [ -e "$f" ] || [ -L "$f" ]; then in_manifest file "$f" || die "$f exists and isn't from this kit; move it away first"; fi
+done
+for f in "$ETC" "$STATE" "$LIB"; do
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi
+  if [ -L "$f" ] || [ ! -d "$f" ] || ! only_roots "$f"; then die "$f already exists and isn't root's alone"; fi
+done
+if ! in_manifest table agent_sandbox && nft list table inet agent_sandbox >/dev/null 2>&1; then die "an nftables table inet agent_sandbox exists and isn't from this kit"; fi
+
 step "folders and settings"
 folder "$ETC" 755
 sed "s/^OWNER=.*/OWNER=$OWNER/" "$config" > "$work/conf"
 put "$CONF" 644 < "$work/conf"
+if [ "$DNS_SERVERS" != auto ]; then put "$RESOLV" 644 < <(render_resolv)
+elif in_manifest file "$RESOLV"; then
+  act rm -f "$RESOLV"
+  [ -n "$dry" ] || forget file "$RESOLV"
+fi
 
 step "account $SANDBOX_USER: no login, no password, no other groups"
 if ! getent passwd "$SANDBOX_USER" >/dev/null; then
@@ -197,6 +226,7 @@ if [ -n "$dry" ]; then
     "$({ ip -4 route show table all; ip -6 route show table all; } | onlink_prefixes)" | sed 's/^/  | /'
 fi
 act systemctl daemon-reload
+note table agent_sandbox
 act systemctl enable --quiet "$NET_UNIT"
 act systemctl stop "$SLICE" # an idle slice keeps its old caps until it starts again
 act systemctl restart "$NET_UNIT"
@@ -211,10 +241,13 @@ else
 fi
 
 step "sudo: $OWNER may run $LIB/run as root"
+# a problem that another file already had is no reason to take ours back below
+sudo_was_fine=""
+if visudo -c >/dev/null 2>&1; then sudo_was_fine=1; else echo "note: sudo visudo -c already reports a problem in another file"; fi
 render_sudoers > "$work/sudoers"
 visudo -c -f "$work/sudoers" >/dev/null || die "the sudo rule doesn't parse; nothing written"
 put "$SUDOERS" 440 < "$work/sudoers"
-if [ -z "$dry" ]; then visudo -c >/dev/null || { rm -f "$SUDOERS"; die "sudo's files no longer parse; removed $SUDOERS again"; }; fi
+if [ -z "$dry" ] && [ -n "$sudo_was_fine" ]; then visudo -c >/dev/null || { rm -f "$SUDOERS"; die "sudo's files no longer parse; removed $SUDOERS again"; }; fi
 
 if [ -n "$dry" ]; then echo "dry run: nothing was changed"; exit 0; fi
 echo "installed. Next: sudo $LIB/check"

@@ -77,12 +77,17 @@ is "an attached IPv6 network is blocked" grep -qE 'set private6 .*2001:db8:1::/6
 is "allows DNS at an IPv4 server" has "$rules" "ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept"
 is "allows DNS at an IPv6 server" has "$rules" "ip6 daddr fe80::1 meta l4proto { tcp, udp } th dport 53 accept"
 line_of() { grep -nF -- "$1" <<< "$rules" | sed -n 1p | cut -d: -f1; }
+is "Azure's platform address is blocked" grep -qE 'set private4 .*[{,]168\.63\.129\.16,' <<< "$rules"
+is "answers on this machine come from AGENT_PORTS only" eq "$(grep 'ct direction reply' <<< "$rules" | sed 's/^ *//')" 'ct direction reply oifname != "lo" counter name blocked_inbound reject with icmpx type admin-prohibited
+ct direction reply tcp sport 28000-28099 accept
+ct direction reply counter name blocked_inbound reject with icmpx type admin-prohibited'
 is "exceptions come before the blocks" test "$(line_of 'dport 28000-28099 accept')" -lt "$(line_of 'oifname "lo" counter name blocked_machine')"
 is "the blocks come before the internet" test "$(line_of 'ip6 daddr @private6')" -lt "$(grep -nxF '    accept' <<< "$rules" | cut -d: -f1)"
 # shellcheck disable=SC2034 # read by render_nft
 AGENT_PORTS="" ALLOW="192.168.1.20:5000 [fd12::20]:53/udp" INTERNET_PORTS="80 443"
 rules=$(render_nft 4242 "" "")
 is "no AGENT_PORTS, no rule for them" not grep -q 'daddr 127.0.0.1' <<< "$rules"
+is "no AGENT_PORTS, no answers at all" not grep -qE 'ct direction reply .*accept' <<< "$rules"
 is "ALLOW, IPv4" has "$rules" "ip daddr 192.168.1.20 tcp dport 5000 accept"
 is "ALLOW, IPv6 and udp" has "$rules" "ip6 daddr fd12::20 udp dport 53 accept"
 is "a list of internet ports" has "$rules" "th dport { 80,443 } accept"
@@ -92,6 +97,10 @@ echo "--- units"
 load_conf "$ROOT/sandbox.conf"
 same() { sed -n '/^KillMode/,$p' <<< "$1"; }
 is "the check looks from the same sandbox a run gets" eq "$(same "$(render_unit check)")" "$(same "$(render_unit run)")"
+is "a run gets the DNS settings as files, never a folder with sockets in it" not grep -qE '^BindReadOnlyPaths=.*/run/systemd/resolve( |$)' <<< "$(render_unit run)"
+DNS_SERVERS="192.0.2.53 fd00::53"
+is "with DNS_SERVERS a run's resolv.conf names them" eq "$(render_resolv | grep -v '^#' | paste -sd ' ' -)" "nameserver 192.0.2.53 nameserver fd00::53"
+is "and the run sees that file" has "$(render_unit run)" "BindReadOnlyPaths=/etc/agent-sandbox/resolv.conf:/"
 OWNER=dev
 is "the sudo rule names one command" eq "$(render_sudoers | grep -v '^#')" "dev ALL=(root) NOPASSWD: /usr/local/lib/agent-sandbox/run"
 is "sizes" eq "$(to_bytes 512M) $(to_bytes 4G)" "536870912 4294967296"
@@ -113,8 +122,8 @@ session_test() { # SCRIPT: runs lib/session twice, as the unit does; the result 
   printf %s "$base" > "$T/in/base"
   printf '%s\n' "KEY='a b'" 'not a variable' > "$T/in/env"
   printf '%s\0' bash -c "$1" > "$T/in/command"
-  env HOME="$T/box" SESSION_IN="$T/in" SESSION_TEMPLATE="$ROOT/home" "$ROOT/lib/session" run
-  env HOME="$T/box" SESSION_IN="$T/in" SESSION_TEMPLATE="$ROOT/home" "$ROOT/lib/session" collect
+  env HOME="$T/box" GIT_CONFIG_GLOBAL="$T/box/.gitconfig" SESSION_IN="$T/in" SESSION_TEMPLATE="$ROOT/home" "$ROOT/lib/session" run
+  env HOME="$T/box" GIT_CONFIG_GLOBAL="$T/box/.gitconfig" SESSION_IN="$T/in" SESSION_TEMPLATE="$ROOT/home" "$ROOT/lib/session" collect
 }
 result=$T/box/.sandbox/result.bundle
 # shellcheck disable=SC2016 # for the run's shell
@@ -128,6 +137,17 @@ session_test 'true' >/dev/null
 is "no commits, no bundle" not test -e "$result"
 session_test 'git checkout -qb other; echo 3 > c; git add .; git commit -qm three' >/dev/null
 is "commits on another branch aren't given back" not test -e "$result"
+
+# git settings of the run's own repo and home that name a program
+# shellcheck disable=SC2016 # for the run's shell
+session_test 'printf "#!/bin/sh\ntouch \"%s/planted-ran\"\n" "$HOME" > ~/planted; chmod +x ~/planted
+  for k in core.fsmonitor core.pager core.sshCommand core.alternateRefsCommand uploadpack.packObjectsHook diff.external; do git config $k ~/planted; git config --global $k ~/planted; done
+  git config filter.x.clean ~/planted; echo "* filter=x" > .git/info/attributes
+  for h in reference-transaction post-commit post-index-change; do cp ~/planted .git/hooks/$h; done
+  echo 5 > e; git -c core.fsmonitor= -c core.hooksPath=/dev/null -c filter.x.clean=cat add e; git -c core.fsmonitor= -c core.hooksPath=/dev/null commit -qm five; git config --global core.hooksPath ~/work/.git/hooks; rm -f ~/planted-ran' >/dev/null 2>&1
+is "collecting starts no program that the run's git settings name" not test -e "$T/box/planted-ran"
+is "the plant is real: git status there starts it" bash -c 'cd "$1/work" && HOME=$1 git status >/dev/null 2>&1; test -e "$1/planted-ran"' _ "$T/box"
+is "and the commit is still collected" check_bundle "$repo" "$result" feat/x "$base"
 
 echo "--- bundles that must be refused"
 refused() { # TEXT EXPECTED BUNDLE BRANCH BASE
@@ -155,12 +175,32 @@ session_test 'b=$(echo x | git hash-object -w --stdin); t=$(printf "100644 blob 
   git update-ref refs/heads/feat/x "$(git commit-tree -p HEAD -m bad "$t")"' >/dev/null
 refused "a commit that carries a .git folder" "REFUSED: git found broken or dangerous" "$result" feat/x "$base"
 
+echo "--- commits that can't be stored"
+session_test 'echo 6 > f; git add .; git commit -qm six' >/dev/null
+mkdir -p "$repo/.git/refs/agent-sandbox/feat"
+touch "$repo/.git/refs/agent-sandbox/feat/x.lock"
+refused "a locked ref" "REFUSED: the commits couldn't be stored" "$result" feat/x "$base"
+rm -f "$repo/.git/refs/agent-sandbox/feat/x.lock"
+git -C "$repo" update-ref -d refs/agent-sandbox/feat/x
+git -C "$repo" update-ref refs/agent-sandbox/feat/x/old "$base"
+refused "a ref that is in the way" "REFUSED: the commits couldn't be stored" "$result" feat/x "$base"
+git -C "$repo" update-ref -d refs/agent-sandbox/feat/x/old
+
 echo "--- what the owner is told to read"
 session_test 'mkdir -p .github/workflows; echo x > .github/workflows/ci.yml; ln -s /etc/passwd link; echo y > plain; git add .; git commit -qm files' >/dev/null
 out=$(check_bundle "$repo" "$result" feat/x "$base")
 is "a CI file is pointed out" has "$out" "  .github/workflows/ci.yml"
 is "a symlink is pointed out" has "$out" "  link"
 is "a plain file isn't" not grep -q '  plain' <<< "$out"
+# shellcheck disable=SC2016 # for the run's shell
+session_test 'mkdir -p .github/workflows é; echo x > .github/workflows/é.yml; echo x > é/CLAUDE.md; echo x > é/package.json; echo x > "$(printf "tab\there")"; echo x > GEMINI.md
+  printf x > "$(printf "a\033]0;title\007\nb")"; ln -s /etc "$(printf "l\033[2Jink")"; echo x > makefile; git add .; git commit -qm odd' >/dev/null
+out=$(check_bundle "$repo" "$result" feat/x "$base")
+for x in '.github/workflows/' /CLAUDE.md /package.json GEMINI.md makefile; do is "pointed out with odd names around: $x" grep -qE "^  .*$x" <<< "$out"; done
+is "a symlink with an odd name is pointed out" has "$out" "  l^[[2Jink"
+is "no control characters in the list" eq "$(LC_ALL=C tr -d '\011\012\040-\176' <<< "$out" | wc -c)" 0
+is "logs come without control characters, and with their text" eq "$(printf 'a\tb\nc\033]52;c;eA==\007\r\302\233é' | plain_text)" "$(printf 'a\tb\nc]52;c;eA==é')"
+
 printf '#!/bin/sh\ntouch %s/hook-ran\n' "$T" > "$repo/.git/hooks/reference-transaction"
 chmod +x "$repo/.git/hooks/reference-transaction"
 check_bundle "$repo" "$result" feat/x "$base" >/dev/null
