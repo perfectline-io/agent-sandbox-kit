@@ -19,7 +19,8 @@ SSHD_CONF=/etc/ssh/sshd_config.d/50-agent-sandbox.conf
 UNIT_DIR=/etc/systemd/system
 # Places outside its home where the account could own something. The wipe empties and checks them.
 DUMPS=/var/lib/systemd/coredump
-SCAN_DIRS=(/tmp /var/tmp /dev/shm /dev/mqueue /run /var/spool /var/mail /var/crash)
+# /run/lock can be a mount of its own, open to all, and the search doesn't cross into other mounts.
+SCAN_DIRS=(/tmp /var/tmp /dev/shm /dev/mqueue /run /run/lock /var/spool /var/mail /var/crash)
 
 # what the install puts outside its own folders
 OTHER_FILES=("$SUDOERS" "$SSHD_CONF" "$UNIT_DIR/$SLICE" "$UNIT_DIR/$NET_UNIT" "$UNIT_DIR/$RUN_UNIT" "$UNIT_DIR/$CHECK_UNIT" /usr/local/bin/agent-sandbox /usr/local/bin/run-limited)

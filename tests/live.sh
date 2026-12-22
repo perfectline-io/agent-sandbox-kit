@@ -415,13 +415,13 @@ traces() { # everything of the account's on the whole disk and in memory, looked
   ps -o pid=,args= -U "$SB_UID"
   { find / -xdev \( -uid "$SB_UID" -o -gid "$SB_GID" \) ! -path "$BOX" ! -path /var/lib/agent-sandbox/in
     find "$BOX" -mindepth 1
-    find /tmp /var/tmp /dev/shm /dev/mqueue /run -xdev \( -uid "$SB_UID" -o -gid "$SB_GID" \); } 2>/dev/null | sort -u
+    find /tmp /var/tmp /dev/shm /dev/mqueue /run /run/lock -xdev \( -uid "$SB_UID" -o -gid "$SB_GID" \); } 2>/dev/null | sort -u
   crontab -l -u agent-sandbox 2>/dev/null
   atq 2>/dev/null | grep -w agent-sandbox
   awk -v u="$SB_UID" 'FNR > 1 && $8 == u { print "shared memory", $2 }' /proc/sysvipc/shm
   true
 }
-mess='echo x > ~/left; for d in /tmp /var/tmp /dev/shm; do mkdir -p $d/deep/er; echo x > $d/deep/er/left; done; chmod 000 ~/left
+mess='echo x > ~/left; for d in /tmp /var/tmp /dev/shm /run/lock; do mkdir -p $d/deep/er; echo x > $d/deep/er/left; done; chmod 000 ~/left
   echo "* * * * * touch /tmp/from-cron" | crontab - && echo CRON; echo "touch /tmp/from-at" | at now + 1 hour && echo AT
   ipcmk -M 4096 >/dev/null; setsid nohup sleep 600 >/dev/null 2>&1 & sleep 1; echo done'
 begin "$mess" >/dev/null
@@ -448,7 +448,7 @@ undrop
 setpriv --reuid "$SB_UID" --regid "$SB_GID" --clear-groups setsid sleep 600 & pids+=($!)
 sleep 1
 found=$(traces)
-for x in "sleep 600" "* * * * * touch" "shared memory" /tmp/deep/er/left /var/tmp/deep/er/left /dev/shm/deep/er/left; do is wiped "sandbox off, left behind: $x" grep -qF -- "$x" <<< "$found"; done
+for x in "sleep 600" "* * * * * touch" "shared memory" /tmp/deep/er/left /var/tmp/deep/er/left /dev/shm/deep/er/left /run/lock/deep/er/left; do is wiped "sandbox off, left behind: $x" grep -qF -- "$x" <<< "$found"; done
 is wiped "sandbox off, left behind: an at job" grep -qx AT <<< "$LOG"
 exits wiped "no run starts on top of it" 3 begin true
 is wiped "clean works" box clean
