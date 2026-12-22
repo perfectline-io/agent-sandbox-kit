@@ -434,12 +434,21 @@ is wiped "with the protection off it does, so the test is real" eq "$(rings)" FO
 undrop
 sysctl -q -p /usr/lib/sysctl.d/50-coredump.conf
 systemctl start systemd-coredump.socket
-dumps() { go 'bash -c "kill -SEGV \$\$"; sleep 3'; find /var/lib/systemd/coredump -name "*.$SB_UID.*" 2>/dev/null | wc -l; }
-is wiped "a crash leaves no core dump" eq "$(dumps)" 0
+dumps() { find /var/lib/systemd/coredump -name "core.*.$SB_UID.*" 2>/dev/null | wc -l; }
+crash() { # how many core dumps there are after a run that crashes, before and after the wipe
+  local before
+  begin 'bash -c "kill -SEGV \$\$"; sleep 4' >/dev/null
+  box wait >/dev/null
+  before=$(dumps)
+  box clean >/dev/null
+  echo "$before then $(dumps)"
+}
+got=$(crash)
+echo "      a crash with the limit on: $got core dumps"
+is wiped "a crash leaves no core dump after the wipe" test "${got#* then }" = 0
 drop "$OFF" $'[Service]\nLimitCORE=infinity'
-is wiped "with the protection off it does, so the test is real" eq "$(dumps)" 1
+is wiped "with dumps allowed there is one, so the test is real, and the wipe takes it" eq "$(crash)" "1 then 0"
 undrop
-find /var/lib/systemd/coredump -name "*.$SB_UID.*" -delete
 
 # a wipe that can't finish has to say so and block the next run
 begin 'echo x > stuck' >/dev/null
@@ -471,10 +480,15 @@ install -o agent-sandbox -g agent-sandbox -m 600 "$W/key.pub" "$BOX/.ssh/authori
 try_ssh() { ssh -i "$W/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 agent-sandbox@127.0.0.1 true 2>&1; }
 is no-login "SSH refuses the account, with a key it accepts in its home" grep -q "Permission denied" <<< "$(try_ssh)"
 mv /etc/ssh/sshd_config.d/50-agent-sandbox.conf "$W/sshd.conf"
+echo "LogLevel DEBUG2" > /etc/ssh/sshd_config.d/00-live-test.conf
 systemctl restart ssh.service
 out=$(try_ssh)
+rm -f /etc/ssh/sshd_config.d/00-live-test.conf
 is no-login "with the rule off the key is accepted, so the test is real" not grep "Permission denied" <<< "$out"
-grep -q "Permission denied" <<< "$out" && { sshd -T | grep -iE '^(allow|deny|usepam|pubkeyauth|authorizedkeys|strict)'; journalctl --no-pager -n 25 _COMM=sshd + _COMM=sshd-session + _COMM=sshd-auth; ls -ld "$BOX" "$BOX/.ssh" "$BOX/.ssh/authorized_keys"; }
+if grep -q "Permission denied" <<< "$out"; then
+  ssh -v -i "$W/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null agent-sandbox@127.0.0.1 true 2>&1 | grep -iE 'key|auth|identity' | tail -n 25
+  journalctl --no-pager -n 400 -t sshd -t sshd-session -t sshd-auth | grep -iE 'key|auth|denied|refused|bad|perm|user|uid' | tail -n 60
+fi
 is no-login "and even then the account has no shell" grep -qi "not available" <<< "$out"
 mv "$W/sshd.conf" /etc/ssh/sshd_config.d/50-agent-sandbox.conf
 systemctl restart ssh.service

@@ -58,6 +58,11 @@ wipe() {
   systemctl reset-failed "$RUN_UNIT" 2>/dev/null || true
   # the account has no login, so it should have no systemd manager of its own; one that is there goes
   systemctl stop "user@$uid.service" "user-$uid.slice" 2>/dev/null || true
+  # a program that crashed at the end may still be written out
+  for pass in {1..30}; do
+    [ -n "$(systemctl list-units --plain --no-legend --state=active,activating 'systemd-coredump@*')" ] || break
+    sleep 1
+  done
   for pass in 1 2 3 4 5; do
     # processes first, so nothing is left to write new files; files next (cron and at jobs are files)
     for p in $(pids_of "$uid"); do kill -KILL "$p" 2>/dev/null || true; done

@@ -18,6 +18,7 @@ SUDOERS=/etc/sudoers.d/agent-sandbox
 SSHD_CONF=/etc/ssh/sshd_config.d/50-agent-sandbox.conf
 UNIT_DIR=/etc/systemd/system
 # Places outside its home where the account could own something. The wipe empties and checks them.
+DUMPS=/var/lib/systemd/coredump
 SCAN_DIRS=(/tmp /var/tmp /dev/shm /dev/mqueue /run /var/spool /var/mail /var/crash)
 
 die() { echo "${0##*/}: $1" >&2; exit "${2:-1}"; }
@@ -284,7 +285,7 @@ RestrictRealtime=yes
 # kernel keyrings belong to the account's number, not to a process or a file, so they would outlive a wipe
 SystemCallFilter=~@keyring
 SystemCallErrorNumber=EPERM
-# core dumps are stored by root, where the wipe doesn't look
+# asks for no core dumps; systemd 255 may store one anyway, so the wipe looks for them too
 LimitCORE=0
 
 # the rest of the machine
@@ -331,6 +332,8 @@ files_of() {
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     find "$d" -xdev -mindepth 1 \( -uid "$1" -o -gid "$2" \) -print0 2>/dev/null || true
   done
+  # core dumps belong to root; the account's number is in the name: core.PROGRAM.UID.BOOT.PID.TIME
+  [ ! -d "$DUMPS" ] || find "$DUMPS" -maxdepth 1 -regextype posix-extended -regex ".*/core\.[^.]*\.$1\.[0-9a-f]{32}\..*" -print0 2>/dev/null || true
 }
 
 # ipc_of UID: "m ID", "q ID" and "s ID" for its shared memory, message queues and semaphores.
