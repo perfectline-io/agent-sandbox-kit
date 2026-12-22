@@ -227,7 +227,13 @@ noticed private-networks "network rules gone"
 noticed no-inbound "network rules gone"
 "$LIB/net-rules" apply
 nft insert rule inet agent_sandbox sandbox accept
-notices machine-ports "a rule added by hand"
+notices machine-ports "a rule added by hand that opens everything"
+"$LIB/net-rules" apply
+# the look from inside doesn't try this address, so only the comparison with the loaded rules can tell
+nft insert rule inet agent_sandbox sandbox ip daddr 10.9.8.7 accept
+look
+noticed private-networks "a rule added by hand that opens one address"
+noticed no-inbound "a rule added by hand that opens one address"
 "$LIB/net-rules" apply
 drop "$OFF" $'[Service]\nProtectHome=no'
 notices owner-files "a drop-in that opens the homes"
