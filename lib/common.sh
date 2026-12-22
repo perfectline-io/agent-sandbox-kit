@@ -304,8 +304,10 @@ RestrictRealtime=yes
 # network rules know nothing of a VM's sockets to its host, for one, so that way around has to be closed
 SystemCallFilter=~@keyring io_uring_setup io_uring_enter io_uring_register
 SystemCallErrorNumber=EPERM
-# asks for no core dumps; systemd 255 may store one anyway, so the wipe looks for them too
-LimitCORE=0
+# no core dumps. 1 byte and not 0: at 0 the kernel still hands a crash to systemd-coredump, which logs the
+# program's variables, API keys included, and may store the dump. At 1 it hands over nothing. A run can still
+# lower its own limit to 0, so the wipe looks for dumps too
+LimitCORE=1
 
 # the rest of the machine
 ProtectProc=invisible

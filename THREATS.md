@@ -22,7 +22,7 @@ What this kit assumes, what it stops, what it doesn't, and which of its claims h
 - **Use of your internet connection.** A run can send spam, scan or attack public addresses from your address. `INTERNET_PORTS` narrows it.
 - **The variables you hand over.** The run can read and send them. Use a key with a spending limit that you can revoke.
 - **A full disk.** There is no quota on the home or the temp folders.
-- **The system journal.** What a run prints goes there, at a limited rate. A run can still push out older log lines of other services, and secrets it prints stay there after the wipe.
+- **The system journal.** What a run prints goes there, at a limited rate. A run can still push out older log lines of other services, and secrets it prints stay there after the wipe. Where `systemd-coredump` is installed, a run that lowers its own core limit to 0 and then crashes puts the variables of the crashed program there too.
 - **Files that every account may read** outside `/home`, `/root`, `/run` and `HIDE`. Look for passwords in world-readable files in `/etc`, `/opt` and `/var`.
 - **Your router's public address.** Many routers answer on their public address from inside, with the admin page or forwarded ports. It isn't a private address, so the rules let it through. Add it to `BLOCK`.
 - **Other networks behind your router with public IPv6 addresses.** Only networks the machine is directly attached to are found by themselves. Add your whole IPv6 prefix to `BLOCK`.

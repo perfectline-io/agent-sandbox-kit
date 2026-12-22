@@ -480,11 +480,13 @@ crash() { # how many core dumps there are after a run that crashes, before and a
   box clean >/dev/null
   echo "$before then $(dumps)"
 }
-got=$(crash)
-echo "      a crash with the limit on: $got core dumps"
-is wiped "a crash leaves no core dump after the wipe" test "${got#* then }" = 0
+# journal entries about crashes of the account that hold a program's variables
+logged_vars() { journalctl --sync; journalctl -q -o export "COREDUMP_UID=$SB_UID" 2>/dev/null | grep -ac 'AGENT_PORTS='; }
+is wiped "a crash leaves no core dump, not even before the wipe" eq "$(crash)" "0 then 0"
+is wiped "and none of the run's variables in the system journal" eq "$(logged_vars)" 0
 drop "$OFF" $'[Service]\nLimitCORE=infinity'
 is wiped "with dumps allowed there is one, so the test is real, and the wipe takes it" eq "$(crash)" "1 then 0"
+is wiped "and then the journal has the run's variables, so that test is real too" test "$(logged_vars)" -gt 0
 undrop
 
 # a wipe that can't finish has to say so and block the next run
