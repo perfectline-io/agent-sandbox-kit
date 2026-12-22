@@ -202,6 +202,7 @@ for x in '.github/workflows/' /CLAUDE.md /package.json GEMINI.md makefile; do is
 is "a symlink with an odd name is pointed out" has "$out" "  l^[[2Jink"
 is "no control characters in the list" eq "$(LC_ALL=C tr -d '\011\012\040-\176' <<< "$out" | wc -c)" 0
 is "logs come without control characters, and with their text" eq "$(printf 'a\tb\nc\033]52;c;eA==\007\r\302\233é' | plain_text)" "$(printf 'a\tb\nc]52;c;eA==é')"
+is "logs: taking one control character out doesn't put another together" eq "$(printf 'a\302\302\233\2332Jb \302\240 \302\251' | plain_text)" "$(printf 'a2Jb \302\240 \302\251')"
 
 printf '#!/bin/sh\ntouch %s/hook-ran\n' "$T" > "$repo/.git/hooks/reference-transaction"
 chmod +x "$repo/.git/hooks/reference-transaction"

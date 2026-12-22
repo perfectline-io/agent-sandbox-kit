@@ -28,8 +28,9 @@ RISKY='(^|/)(\.github/|\.gitlab-ci\.yml$|\.circleci/|\.claude/|\.cursor/|\.curso
 # NUL-separated names on stdin, one indented line each, with nothing in them a terminal would act on
 printable_names() { tr '\n\0' '?\n' | cat -v | sed 's/^/  /'; }
 # what a run printed, without the control characters that could move the cursor, set the clipboard or
-# rewrite what is on the screen; newlines and tabs stay
-plain_text() { LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C sed 's/\xc2[\x80-\x9f]//g'; }
+# rewrite what is on the screen; newlines and tabs stay. The second half takes whole runs of bytes, because
+# taking out only the pair in the middle of C2 C2 9B 9B would leave a new pair
+plain_text() { LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C sed -E 's/\xc2+[\x80-\x9f]+//g'; }
 
 # check_bundle REPO BUNDLE BRANCH BASE: checks the bundle in a scratch repo, then stores its commits
 # in REPO as refs/agent-sandbox/BRANCH. Nothing reaches REPO before every check has passed.
