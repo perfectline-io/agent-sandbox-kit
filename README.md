@@ -1,6 +1,6 @@
-# Agent sandbox kit
+# PerfectLine Sandbox
 
-Turns an Ubuntu machine into a place where coding agents run in an account of their own, with a ceiling on CPU, memory, processes and time, limits on what they reach over the network, and a wipe after every run. It is plain Linux: one account, four systemd units, one nftables table and some bash. You can read all of it in an afternoon, and you should before you trust it.
+An agent sandbox for your own server. It turns an Ubuntu machine into a place where coding agents run in an account of their own, with a ceiling on CPU, memory, processes and time, limits on what they reach over the network, and a wipe after every run. It is plain Linux: one account, four systemd units, one nftables table and some bash. You can read all of it in an afternoon, and you should before you trust it.
 
 **Status: version 1.** The promises below are tested on fresh Ubuntu 24.04 and 26.04 machines by [the CI workflow](.github/workflows/ci.yml). Look at its latest run before you rely on any of them. Nobody outside the project has reviewed the kit's security yet.
 

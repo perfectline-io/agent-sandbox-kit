@@ -196,7 +196,7 @@ END
 
 render_slice() {
   cat <<END
-# Made by agent-sandbox-kit's install.sh from $CONF.
+# Made by PerfectLine Sandbox's install.sh from $CONF.
 [Unit]
 Description=Caps for everything an agent run starts
 [Slice]
@@ -209,7 +209,7 @@ END
 
 render_net_unit() {
   cat <<END
-# Made by agent-sandbox-kit's install.sh.
+# Made by PerfectLine Sandbox's install.sh.
 [Unit]
 Description=What the agent sandbox account reaches over the network
 # nftables.service starts by deleting every rule, so load after it
@@ -229,7 +229,7 @@ render_unit() {
   local x
   if [ "$1" = run ]; then
     cat <<END
-# Made by agent-sandbox-kit's install.sh from $CONF.
+# Made by PerfectLine Sandbox's install.sh from $CONF.
 [Unit]
 Description=One agent run
 # if the network rules are stopped, the run is stopped too
@@ -248,7 +248,7 @@ TimeoutStopSec=30
 END
   else
     cat <<END
-# Made by agent-sandbox-kit's install.sh from $CONF.
+# Made by PerfectLine Sandbox's install.sh from $CONF.
 [Unit]
 Description=Look at the agent sandbox from inside
 [Service]
@@ -325,15 +325,15 @@ END
 }
 
 render_resolv() {
-  echo "# Made by agent-sandbox-kit from DNS_SERVERS in $CONF. A run sees this as its /etc/resolv.conf."
+  echo "# Made by PerfectLine Sandbox from DNS_SERVERS in $CONF. A run sees this as its /etc/resolv.conf."
   # shellcheck disable=SC2086 # a list of addresses
   printf 'nameserver %s\n' $DNS_SERVERS
 }
 render_sudoers() {
-  printf '# Made by agent-sandbox-kit: %s may run this one root-owned script as root; this file allows nothing else.\n%s ALL=(root) NOPASSWD: %s/run\n' "$OWNER" "$OWNER" "$LIB"
+  printf '# Made by PerfectLine Sandbox: %s may run this one root-owned script as root; this file allows nothing else.\n%s ALL=(root) NOPASSWD: %s/run\n' "$OWNER" "$OWNER" "$LIB"
 }
 render_sshd() {
-  printf '# Made by agent-sandbox-kit: no SSH as the sandbox account, whatever keys a run leaves in its home.\nDenyUsers %s\n' "$SANDBOX_USER"
+  printf '# Made by PerfectLine Sandbox: no SSH as the sandbox account, whatever keys a run leaves in its home.\nDenyUsers %s\n' "$SANDBOX_USER"
 }
 
 # --- what the account has on the machine -------------------------------------------------------
